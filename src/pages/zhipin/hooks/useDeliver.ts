@@ -10,6 +10,7 @@ import {
 import { useCommon } from '@/composables/useCommon'
 import { createEmptyStatistics, useStatistics } from '@/composables/useStatistics'
 import { getRuntimeGreetingMode } from '@/config/greetingMode'
+import { waitForDeliveryDeadline } from '@/delivery/deadline'
 import { getDeliveryLifecycle } from '@/delivery/lifecycle'
 import { useConf } from '@/stores/conf'
 import { reportDeliveryStage, reportDeliveryWait } from '@/stores/deliveryActivity'
@@ -32,12 +33,13 @@ import {
   PageSessionUnavailableError,
   RateLimitError,
   RetryablePipelineError,
+  SameHrRepeatError,
   SecurityCheckRequiredError,
   UnknownError,
 } from '@/types/deliverError'
 import type { FormData } from '@/types/formData'
 import { AgentMessage } from '@/ui/instrument'
-import { delay, getCurDay } from '@/utils'
+import { getCurDay } from '@/utils'
 import { ActionGateTimeoutError } from '@/utils/actionGate'
 import { getCurrentPaceMultiplier } from '@/utils/actionGateStore'
 import { assertBossSecurityCheckClear } from '@/utils/bossPageState'
@@ -88,6 +90,8 @@ type PublishPhase = 'sent' | 'confirmed' | 'unknown'
 
 export interface DeliveryBatchHooks {
   taskId?: string
+  onBatchRest?: (rest: import('@/delivery/batchRest').BatchRest) => Promise<void>
+  confirmOwner?: () => Promise<boolean>
   /** 仅计划倒计时，不在岗位处理栈里操作列表或路由。 */
   onIdle?: () => void
   /** 岗位已结束且检查点已落盘后，允许让出剩余批次去补给。 */
@@ -153,7 +157,13 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
     // 兼容操作面板调用；批量休息按今日累计成功数判断，避免页面跳转后漏休息。
   }
 
-  function setDeliveryStage(ctx: logData, data: MyJobListData, stage: DeliveryStage, record?: log) {
+  function setDeliveryStage(
+    ctx: logData,
+    data: MyJobListData,
+    stage: DeliveryStage,
+    record?: log,
+    sameHrEligibleAt?: number,
+  ) {
     ctx.deliveryStage = stage
     if (inProgressStages.has(stage)) reportDeliveryStage(stage)
     // 完整 Record 而不是 Partial + ?? 兜底：新增阶段时必须显式给出它对应的岗位状态，
@@ -168,7 +178,8 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
       已过滤: 'filtered',
       投递失败: 'error',
     }
-    data.status.setStatus(statusMap[stage], stage)
+    if (sameHrEligibleAt == null) data.status.setStatus(statusMap[stage], stage)
+    else data.status.setStatus(statusMap[stage], stage, sameHrEligibleAt)
     if (record) {
       log.touchDelivery(record, ctx)
     }
@@ -343,6 +354,7 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
           assertBossSecurityCheckClear()
           setDeliveryStage(ctx, data, '正在建立沟通', record)
           await sendPublishReq(data, undefined, 3, {}, ctx, {
+            confirmOwner: activeBatchHooks?.confirmOwner,
             limitConfirmationAttempted: false,
             shouldAbort: () => common.deliverStop,
             minIntervalMs: getMinimumJobIntervalMs(),
@@ -360,6 +372,22 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
           addLogTrace(ctx, '投递后处理', 'info', `开始执行 ${chandle.after.length} 个投递后处理`)
         }
 
+        if (mode === 'full' && isGreetingRuntimeEnabled()) {
+          ctx.greetingSend = {
+            ok: false,
+            type: getRuntimeGreetingMode(conf.formData, liveConf.formData),
+            ...ctx.greetingSend,
+            progressVersion: 1,
+          }
+        }
+        const greetingArgs = {
+          data,
+          confirmOwner: activeBatchHooks?.confirmOwner,
+          saveGreetingProgress: async () => {
+            log.touchDelivery(record, ctx)
+            await log.flush()
+          },
+        }
         setDeliveryStage(ctx, data, '正在打招呼', record)
         if (shouldWaitForBatchRest) {
           await flushJobRunState(ctx, record, '已建立沟通，进入招呼语阶段')
@@ -379,7 +407,7 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
             fullJobPaceApplied = true
             setDeliveryStage(ctx, data, '正在打招呼', record)
           }
-          await chandle.retryGreeting({ data }, ctx)
+          await chandle.retryGreeting(greetingArgs, ctx)
         } else {
           for (const [afterIndex, h] of chandle.after.entries()) {
             if (isGreetingRuntimeEnabled()) {
@@ -390,7 +418,7 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
             setDeliveryStage(ctx, data, '正在打招呼', record)
             addLogTrace(ctx, '投递后处理', 'info', `${label}开始`)
             try {
-              await h({ data }, ctx)
+              await h(greetingArgs, ctx)
               addLogTrace(ctx, '投递后处理', 'success', `${label}完成`)
             } catch (e) {
               addLogTrace(ctx, '投递后处理', 'danger', `${label}失败：${errorHandle(e)}`)
@@ -554,12 +582,15 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
         const isGreetingAfterPublishFailure = e instanceof GreetError && ctx.publish?.ok === true
         const isDetailAccessFailure = e instanceof JobDetailAccessError
         const isPageSessionFailure = e instanceof PageSessionUnavailableError
+        const sameHrEligibleAt = e instanceof SameHrRepeatError ? e.eligibleAt : undefined
+        if (sameHrEligibleAt != null) shouldCachePipeline = false
         const failureStage = inferFailureStage(ctx)
         setDeliveryStage(
           ctx,
           data,
           e.state === 'warning' && !isDetailAccessFailure ? '已过滤' : '投递失败',
           record,
+          sameHrEligibleAt,
         )
         ctx.failureStage = failureStage
         ctx.failureReason = e.message ?? ''
@@ -574,7 +605,13 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
               ? '过滤'
               : '失败'
         ctx.err = e.message ?? ''
-        addLogTrace(ctx, e.state === 'warning' ? '筛选/跳过' : '失败', e.state, e.message ?? '')
+        addLogTrace(
+          ctx,
+          e.state === 'warning' ? '筛选/跳过' : '失败',
+          e.state,
+          e.message ?? '',
+          sameHrEligibleAt == null ? undefined : { sameHrEligibleAt },
+        )
         log.finishDelivery(record, e as logErr, ctx)
         logger.warn(
           isGreetingAfterPublishFailure
@@ -654,11 +691,12 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
         }
 
         if (isGreetingAfterPublishFailure) {
-          const msg =
-            'BOSS沟通已建立但招呼语未确认发送，已记录为招呼语失败，继续处理后续岗位，可从打招呼阶段重试'
+          const msg = ctx.retryable
+            ? '已建立沟通，招呼语未发完，可从未发送的段落继续'
+            : '已建立沟通，招呼语发送结果不确定，请人工核对。已跳过自动续发'
           addLogTrace(ctx, '流程', 'warning', msg)
           log.touchDelivery(record, ctx)
-          AgentMessage.info('招呼语发送未确认，已继续处理后续岗位')
+          AgentMessage.info(ctx.retryable ? '招呼语发送未确认，已继续处理后续岗位' : msg)
           return 'failed'
         }
 
@@ -1095,7 +1133,16 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
   async function resumePendingGreetingRecords(
     chandle: Awaited<ReturnType<typeof createHandle>>,
   ): Promise<JobListHandleResult | null> {
-    const records = getPendingGreetingRetryRecords()
+    let records = getPendingGreetingRetryRecords()
+    if (records.length === 0) return null
+    try {
+      await log.refreshGreetingRecords(records)
+      records = getPendingGreetingRetryRecords()
+    } catch (error) {
+      log.info('招呼语续发', '暂时无法核对其他页面的发送结果，保留记录等待下次续发')
+      logger.warn('招呼语进度读取失败', error)
+      return null
+    }
     if (records.length === 0) return null
     log.info('招呼语续发', `发现 ${records.length} 条已建立沟通但未完成的招呼语，开始自动续发`)
 
@@ -1226,6 +1273,16 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
     common.deliverLock = true
     common.deliverStop = false
     try {
+      if (record.data.greetingId && record.data.publish?.ok) {
+        await log.refreshGreetingRecords([record])
+        const latest = log.data.value.find(
+          (row) => row.data?.greetingId === record.data?.greetingId,
+        )
+        if (latest?.data !== record.data || common.deliverStop) {
+          AgentMessage.info('招呼语进度已变化，请查看最新记录')
+          return
+        }
+      }
       record.data.retryAttempts = retryAttempts + 1
       record.data.maxRetryAttempts = maxManualJobRetries
       data.retryAttempts = retryAttempts + 1
@@ -1306,10 +1363,13 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
     paceMultiplier = 1,
     phase: 'before-publish' | 'before-greeting' | 'browse' = 'browse',
   ) {
-    const elapsedMs = Math.max(0, Date.now() - startedAt)
+    const plannedAt = Date.now()
+    const elapsedMs = Math.max(0, plannedAt - startedAt)
     const remainingMs = Math.max(0, targetDurationMs - elapsedMs)
     log.recordDiagnostic('投递节奏核对', {
       phase,
+      plannedAt,
+      visibility: document.visibilityState,
       jobId: ctx.listData.encryptJobId,
       source: ctx.deliverySource ?? getDeliveryLimitSource(),
       greetingMode: getRuntimeGreetingMode(conf.formData, liveConf.formData),
@@ -1350,7 +1410,23 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
     reportDeliveryWait(waitLabel, remainingMs)
     if (!common.deliverStop && hasDailyDeliveryRemaining(statistics.todayData))
       activeBatchHooks?.onIdle?.()
-    await delayWithStop(remainingMs)
+    const waitingAt = Date.now()
+    const visibilityAtStart = document.visibilityState
+    const dueAt = plannedAt + remainingMs
+    await waitUntil(dueAt)
+    const wokeAt = Date.now()
+    log.recordDiagnostic('投递等待结束', {
+      phase,
+      jobId: ctx.listData.encryptJobId,
+      plannedAt,
+      waitingAt,
+      dueAt,
+      wokeAt,
+      lateMs: Math.max(0, wokeAt - dueAt),
+      visibilityAtStart,
+      visibilityAtWake: document.visibilityState,
+      stopped: common.deliverStop,
+    })
   }
 
   async function waitForBatchRest(successCount: number) {
@@ -1358,13 +1434,18 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
     const restMinutes = Math.max(0, conf.formData.delay.batchRestMinutes)
     if (batchSize === 0 || restMinutes === 0 || successCount % batchSize !== 0) return
 
-    const restSeconds = restMinutes * 60
+    const startedAt = Date.now()
+    const dueAt = startedAt + restMinutes * 60_000
     const msg = `已投递/打招呼 ${successCount} 个，进入批量休息 ${restMinutes} 分钟，休息结束后会自动继续`
     log.info('批量休息', msg)
     AgentMessage.info(msg)
-    reportDeliveryWait(`批次休息（已投 ${successCount} 个）`, restSeconds * 1000)
     if (!common.deliverStop) activeBatchHooks?.onIdle?.()
-    await delayWithStop(restSeconds * 1000)
+    if (activeBatchHooks?.onBatchRest) {
+      await activeBatchHooks.onBatchRest({ startedAt, dueAt, successCount })
+    } else {
+      reportDeliveryWait(`批次休息（已投 ${successCount} 个）`, dueAt - startedAt)
+      await waitUntil(dueAt)
+    }
     if (common.deliverStop) {
       log.info('批量休息', `批量休息被停止打断，当前成功 ${successCount} 个`)
       return
@@ -1372,12 +1453,12 @@ export const useDeliver = defineStore('zhipin/deliver', () => {
     log.info('批量休息', `批量休息结束，继续投递，当前成功 ${successCount} 个`)
   }
 
-  async function delayWithStop(ms: number) {
-    const deadline = Date.now() + ms
-    while (Date.now() < deadline) {
-      if (common.deliverStop) return
-      await delay(Math.min(5, Math.max(0, (deadline - Date.now()) / 1000)))
-    }
+  function waitUntil(dueAt: number) {
+    return waitForDeliveryDeadline(
+      dueAt,
+      lifecycle.run.value?.abort.signal,
+      () => common.deliverStop,
+    )
   }
   return {
     createHandle,

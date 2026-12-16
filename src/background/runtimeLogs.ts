@@ -11,6 +11,7 @@ const maxDiagnosticTextLength = 320
 const writeQueues = new Map<string, Promise<void>>()
 
 export interface BackgroundRuntimeLogRecord {
+  eventId?: string
   title: string
   state: 'info' | 'success' | 'warning' | 'danger'
   state_name: string
@@ -151,6 +152,7 @@ export async function appendAccountRuntimeLog(
   const createdAt = record.createdAt ?? Date.now()
   const safeRecord: BackgroundRuntimeLogRecord = {
     ...record,
+    eventId: crypto.randomUUID(),
     createdAt,
   }
   await enqueueWrite(key, async () => {

@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { storageGet, storageSet, fetchMock } = vi.hoisted(() => ({
+const { storageGet, storageSet, setItems, fetchMock, persisted, removeItems } = vi.hoisted(() => ({
+  persisted: new Map<string, any>(),
+  setItems: vi.fn(),
+  removeItems: vi.fn(),
   storageGet: vi.fn(),
   storageSet: vi.fn(),
   fetchMock: vi.fn(),
@@ -10,6 +13,10 @@ vi.mock('#imports', () => ({
   storage: {
     getItem: storageGet,
     setItem: storageSet,
+    setItems,
+    removeItems,
+    getItems: async (keys: string[]) =>
+      keys.map((key) => ({ key, value: structuredClone(persisted.get(key)) })),
   },
 }))
 
@@ -17,8 +24,19 @@ describe('local diagnostic sink', () => {
   beforeEach(() => {
     vi.resetModules()
     vi.clearAllMocks()
-    storageGet.mockResolvedValue([])
-    storageSet.mockResolvedValue(undefined)
+    persisted.clear()
+    storageGet.mockImplementation(async (key, opts) =>
+      structuredClone(persisted.get(key) ?? opts?.fallback),
+    )
+    storageSet.mockImplementation(async (key, value) => {
+      persisted.set(key, structuredClone(value))
+    })
+    setItems.mockImplementation(async (entries) => {
+      for (const { key, value } of entries) await storageSet(key, value)
+    })
+    removeItems.mockImplementation(async (keys) => {
+      for (const key of keys) persisted.delete(key)
+    })
     fetchMock.mockImplementation(async (_url, options) => ({
       ok: true,
       json: async () => ({ ok: true, accepted: JSON.parse(options.body).events.length }),
@@ -133,10 +151,8 @@ describe('local diagnostic sink', () => {
     })
 
     expect(sent).toBe(false)
-    expect(storageSet).toHaveBeenCalledWith(localDiagnosticSink.queueKey, expect.any(Array))
-    expect(
-      storageSet.mock.calls.filter(([key]) => key === localDiagnosticSink.queueKey).at(-1)?.[1],
-    ).toHaveLength(1)
+    expect(persisted.get(localDiagnosticSink.queueKey)).toMatchObject({ head: 0, tail: 1 })
+    expect(persisted.get(localDiagnosticSink.queueKey + ':event:0').event).toBe('runtime.event')
   })
 
   it('allows bounded feedback text in the dedicated local stream', async () => {
@@ -166,9 +182,8 @@ describe('local diagnostic sink', () => {
     expect(
       await appendLocalDiagnosticEvent({ stream: 'logs', event: 'check', accountUid: 'a' }),
     ).toBe(false)
-    expect(
-      storageSet.mock.calls.filter(([key]) => key === localDiagnosticSink.queueKey).at(-1)?.[1],
-    ).toHaveLength(1)
+    expect(persisted.get(localDiagnosticSink.queueKey)).toMatchObject({ head: 0, tail: 1 })
+    expect(removeItems).not.toHaveBeenCalled()
   })
 
   it('keeps a restored outbox when the separate health metadata cannot be read', async () => {
@@ -248,10 +263,10 @@ describe('local diagnostic sink', () => {
           accountUid: 'a',
           data: { i },
         })
-      const persisted = storageSet.mock.calls
+      const health = storageSet.mock.calls
         .filter(([key]) => key === localDiagnosticSink.healthKey)
         .at(-1)?.[1]
-      expect(persisted).toMatchObject({ produced: 505, dropped: 0 })
+      expect(health).toMatchObject({ produced: 505, dropped: 0 })
       vi.setSystemTime(Date.now() + 16_000)
       const successfulFlushStart = fetchMock.mock.calls.length
       fetchMock.mockImplementation(async (_url, options) => ({
@@ -260,18 +275,18 @@ describe('local diagnostic sink', () => {
       }))
       // One wake drains at most 20 batches, but it never evicts the remainder.
       expect(await flushLocalDiagnosticQueue()).toBe(false)
-      expect(
-        storageSet.mock.calls.filter(([key]) => key === localDiagnosticSink.queueKey).at(-1)?.[1],
-      ).toHaveLength(6)
+      expect(persisted.get(localDiagnosticSink.queueKey)).toMatchObject({ head: 500, tail: 506 })
       vi.setSystemTime(Date.now() + 16_000)
       expect(await flushLocalDiagnosticQueue()).toBe(true)
-      expect(
-        storageSet.mock.calls.filter(([key]) => key === localDiagnosticSink.queueKey).at(-1)?.[1],
-      ).toEqual([])
+      expect(persisted.get(localDiagnosticSink.queueKey)).toMatchObject({ head: 506, tail: 506 })
+      expect([...persisted.keys()].filter((key) => key.includes(':event:'))).toHaveLength(0)
       const sent = fetchMock.mock.calls
         .slice(successfulFlushStart)
         .flatMap(([, options]) => JSON.parse(options.body).events)
       expect(sent).toHaveLength(506)
+      expect(sent.slice(0, 505).map((e) => e.data.i)).toEqual(
+        Array.from({ length: 505 }, (_, i) => i),
+      )
       expect(sent.find((event) => event.event === 'collector.health')).toMatchObject({
         event: 'collector.health',
         sequence: 506,
@@ -280,5 +295,84 @@ describe('local diagnostic sink', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('resumes interrupted migration without losing or duplicating legacy events', async () => {
+    const { localDiagnosticSink, flushLocalDiagnosticQueue } = await import('./localDiagnosticSink')
+    const legacy = Array.from({ length: 55 }, (_, i) => ({
+      id: 'old' + i,
+      at: 100 + i,
+      accountUid: 'anon-12345678',
+      stream: 'logs',
+      event: 'old',
+      data: { i },
+    }))
+    persisted.set(localDiagnosticSink.queueKey, legacy)
+    setItems
+      .mockImplementationOnce(setItems.getMockImplementation()!)
+      .mockRejectedValueOnce(new Error('interrupted'))
+    await expect(flushLocalDiagnosticQueue()).rejects.toThrow('outbox could not be read')
+    expect(persisted.get(localDiagnosticSink.queueKey)).toEqual(legacy)
+    expect(fetchMock).not.toHaveBeenCalled()
+    vi.resetModules()
+    const next = await import('./localDiagnosticSink')
+    expect(await next.flushLocalDiagnosticQueue()).toBe(true)
+    const sent = fetchMock.mock.calls.flatMap(([, opt]) => JSON.parse(opt.body).events)
+    expect(sent.filter((e) => e.event === 'old')).toEqual(legacy)
+  })
+
+  it('writes each offline payload once and drains it in order after a restart', async () => {
+    fetchMock.mockRejectedValue(new Error('offline'))
+    const { appendLocalDiagnosticEvent, localDiagnosticSink } =
+      await import('./localDiagnosticSink')
+    for (let i = 0; i < 60; i++)
+      await appendLocalDiagnosticEvent({
+        stream: 'logs',
+        accountUid: 'a',
+        event: 'test',
+        data: { i, text: 'x'.repeat(8192) },
+      })
+    expect(storageSet.mock.calls.filter(([key]) => key.includes(':event:'))).toHaveLength(60)
+    expect(JSON.stringify(storageSet.mock.calls).length).toBeLessThan(60 * 9500)
+    const savedIds = Array.from(
+      { length: 60 },
+      (_, i) => persisted.get(localDiagnosticSink.queueKey + ':event:' + i).id,
+    )
+    vi.resetModules()
+    fetchMock.mockClear().mockImplementation(async (_, opts) => ({
+      ok: true,
+      json: async () => ({ ok: true, accepted: JSON.parse(opts.body).events.length }),
+    }))
+    expect(await (await import('./localDiagnosticSink')).flushLocalDiagnosticQueue()).toBe(true)
+    const sent = fetchMock.mock.calls.flatMap(([, opt]) => JSON.parse(opt.body).events)
+    expect(sent.filter((e) => e.event === 'test').map((e) => e.id)).toEqual(savedIds)
+  })
+
+  it('keeps a failed append in memory until its durable retry', async () => {
+    const { appendLocalDiagnosticEvent, flushLocalDiagnosticQueue, localDiagnosticSink } =
+      await import('./localDiagnosticSink')
+    setItems.mockRejectedValueOnce(new Error('quota'))
+    expect(
+      await appendLocalDiagnosticEvent({ stream: 'logs', event: 'test', accountUid: 'a' }),
+    ).toBe(false)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(await flushLocalDiagnosticQueue()).toBe(true)
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).events[0].event).toBe('test')
+    expect(persisted.get(localDiagnosticSink.healthKey).persistFailures).toBe(1)
+  })
+
+  it('retries cleanup without resending an acknowledged event after a restart', async () => {
+    const { appendLocalDiagnosticEvent, localDiagnosticSink } =
+      await import('./localDiagnosticSink')
+    removeItems.mockRejectedValueOnce(new Error('worker exit'))
+    expect(
+      await appendLocalDiagnosticEvent({ stream: 'logs', event: 'test', accountUid: 'a' }),
+    ).toBe(true)
+    expect(persisted.has(localDiagnosticSink.queueKey + ':event:0')).toBe(true)
+    vi.resetModules()
+    expect(await (await import('./localDiagnosticSink')).flushLocalDiagnosticQueue()).toBe(true)
+    const sent = fetchMock.mock.calls.flatMap(([, opt]) => JSON.parse(opt.body).events)
+    expect(sent.filter((e) => e.event === 'test')).toHaveLength(1)
+    expect(persisted.has(localDiagnosticSink.queueKey + ':event:0')).toBe(false)
   })
 })

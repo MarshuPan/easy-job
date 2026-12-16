@@ -29,6 +29,8 @@ function withPendingGreetingQueue<T>(operation: () => Promise<T>): Promise<T> {
 
 export interface PendingGreeting {
   id: string
+  greetingId?: string
+  segmentIndex?: number
   createdAt: number
   type: 'ai' | 'custom'
   fromUid: string
@@ -49,7 +51,7 @@ export interface PendingGreetingSendResult {
 
 export interface PendingGreetingStatus {
   waitingFor?: 'connection' | 'pacing'
-  stage: 'queued' | 'waiting' | 'sending' | 'sent' | 'failed' | 'cancelled'
+  stage: 'queued' | 'waiting' | 'sending' | 'sent' | 'handed-off' | 'failed' | 'cancelled'
   reason?: string
   pageUrl?: string
   channel?: 'GeekChatCore' | 'ChatWebsocket'
@@ -101,11 +103,12 @@ function isPendingGreeting(value: unknown): value is PendingGreeting {
 
 export async function enqueuePendingGreeting(
   greeting: Omit<PendingGreeting, 'id' | 'createdAt'>,
+  reservedId?: string,
 ): Promise<PendingGreeting> {
   return withPendingGreetingQueue(async () => {
     const item: PendingGreeting = {
       ...greeting,
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+      id: reservedId ?? `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
       createdAt: Date.now(),
       status: {
         stage: 'queued',
@@ -115,6 +118,7 @@ export async function enqueuePendingGreeting(
       },
     }
     const queue = await getPendingGreetings()
+    if (queue.some((entry) => entry.id === item.id)) throw new Error('招呼语队列编号已存在')
     const otherAccounts = queue.filter((entry) => entry.fromUid !== item.fromUid)
     const currentAccount = queue.filter((entry) => entry.fromUid === item.fromUid)
     currentAccount.push(item)
@@ -171,6 +175,10 @@ export async function consumePendingGreetings(
           remaining.push(item)
           continue
         }
+        if (item.status?.stage === 'handed-off') {
+          remaining.push(item)
+          continue
+        }
         if (uncertainRecipients.has(item.toUid)) {
           remaining.push(item)
           results.push({
@@ -181,20 +189,18 @@ export async function consumePendingGreetings(
           continue
         }
         if (item.status?.stage === 'failed' || item.status?.stage === 'cancelled') {
-          // Retain terminal receipts until the owner reads/removes them. Missing entries
-          // mean success to the caller, and a failed receipt must never auto-send later.
+          // Only the caller can retire a terminal receipt.
           remaining.push(item)
           results.push({ id: item.id, ok: false, error: item.status.reason ?? '待发送消息已终止' })
           continue
         }
-        if (now - item.createdAt > PENDING_GREETING_MAX_AGE_MS) {
+        if (now - item.createdAt >= PENDING_GREETING_MAX_AGE_MS) {
           logger.warn('待发送招呼语已过期，跳过发送', {
             jobName: item.jobName,
             brandName: item.brandName,
             ageMs: now - item.createdAt,
           })
           results.push({ id: item.id, ok: false, error: '待发送招呼语已过期' })
-          // Keep a failure receipt: disappearance is interpreted by the caller as sent.
           remaining.push(withStatus(item, 'failed', '待发送招呼语已过期'))
           changed = true
           continue
@@ -238,6 +244,12 @@ export async function consumePendingGreetings(
         }
         const sendingItem = withStatus(item, 'sending', '发送通道已接管消息，等待本地队列确认')
         await savePendingGreetings([...remaining, sendingItem, ...queue.slice(index + 1)])
+        if (!isCurrentUid(normalizedCurrentUid)) return results
+        if (Date.now() - item.createdAt >= PENDING_GREETING_MAX_AGE_MS) {
+          remaining.push(withStatus(item, 'failed', '待发送招呼语已过期'))
+          changed = true
+          continue
+        }
         try {
           const channel = new Message({
             form_uid: item.fromUid,
@@ -254,9 +266,12 @@ export async function consumePendingGreetings(
           scheduleNextSend()
           recordQueueDiagnostic(item.fromUid, {
             pendingId: item.id,
+            greetingId: item.greetingId,
+            segmentIndex: item.segmentIndex,
             stage: 'local-channel-handoff',
             channel,
           })
+          remaining.push(withStatus(item, 'handed-off', '本地通道已接管', channel))
           results.push({ id: item.id, ok: true, channel })
           changed = true
         } catch (e) {
@@ -435,6 +450,7 @@ export async function claimPendingGreetingForFallback(
     if (
       queue[index].status?.stage === 'sending' ||
       queue[index].status?.stage === 'sent' ||
+      queue[index].status?.stage === 'handed-off' ||
       queue[index].status?.stage === 'cancelled'
     ) {
       return undefined
@@ -450,6 +466,7 @@ export async function claimPendingGreetingForFallback(
 export async function removePendingGreeting(
   id: string,
   expectedUid: string | number,
+  acknowledge = false,
 ): Promise<boolean> {
   const normalizedExpectedUid = String(expectedUid)
   return withPendingGreetingQueue(async () => {
@@ -460,6 +477,7 @@ export async function removePendingGreeting(
     )
     const target = queue.find((item) => item.id === id && item.fromUid === normalizedExpectedUid)
     if (target?.status?.stage === 'sending' || target?.status?.stage === 'sent') return false
+    if ((target?.status?.stage === 'handed-off') !== acknowledge) return false
     if (nextQueue.length === queue.length) return false
     if (!isCurrentUid(normalizedExpectedUid)) return false
     await savePendingGreetings(nextQueue)
@@ -527,6 +545,8 @@ async function savePendingGreetings(queue: PendingGreeting[]) {
     reportedStates.set(item.id, signature)
     recordQueueDiagnostic(item.fromUid, {
       pendingId: item.id,
+      greetingId: item.greetingId,
+      segmentIndex: item.segmentIndex,
       stage: item.status?.stage,
       waitingFor: item.status?.waitingFor,
       reason: item.status?.reason,

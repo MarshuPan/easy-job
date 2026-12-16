@@ -333,32 +333,23 @@ describe('useApplying handles greeting flow', () => {
     storageSetMock.mockReset()
   })
 
-  it('resets only the stored HR history once before applying weekly dedupe', async () => {
+  it('uses existing recruiter timestamps on upgrade and only appends confirmed deliveries', async () => {
     confState.formData.sameHrFilter.value = true
+    const deliveredAt = Date.now() - 13 * 24 * 60 * 60 * 1000
+    const oldRecord = {
+      id: 'old-hr',
+      date: '2026-10-26',
+      deliveredAt,
+      week: '2026-10-26',
+      origin: 'delivery',
+    }
     const storage = new Map<string, unknown>([
-      [
-        'local:sameHr',
-        {
-          '10001': [
-            {
-              id: 'old-hr',
-              date: '2026-10-26',
-              deliveredAt: Date.now(),
-              week: '2026-10-26',
-              origin: 'delivery',
-            },
-          ],
-        },
-      ],
+      ['local:sameHr', { '10001': [oldRecord] }],
       ['local:unrelated', { keep: true }],
     ])
     storageGetMock.mockImplementation(async <T>(key: string, fallback: T) =>
       storage.has(key) ? (storage.get(key) as T) : fallback,
     )
-    storageRmMock.mockImplementation(async (key: string) => {
-      storage.delete(key)
-      return true
-    })
     storageSetMock.mockImplementation(async (key: string, value: unknown) => {
       storage.set(key, value)
       return true
@@ -366,19 +357,22 @@ describe('useApplying handles greeting flow', () => {
 
     const step = handles().SameHrFilter() as { fn: Handler; afterPublish: Handler }
     const data = { ...createJobData(), encryptBossId: 'new-hr' }
+    const sameHrJob = { ...data, encryptJobId: 'another-job', encryptBossId: 'old-hr' }
+    await expect(step.fn({ data: sameHrJob }, createCtx())).rejects.toMatchObject({
+      message: '14 天内已投递给相同招聘者',
+      eligibleAt: deliveredAt + 14 * 24 * 60 * 60 * 1000,
+    })
     await step.fn({ data }, createCtx())
+    expect(storageSetMock).not.toHaveBeenCalled()
     await step.afterPublish({ data }, createCtx())
 
-    expect(storageRmMock).toHaveBeenCalledOnce()
-    expect(storageRmMock).toHaveBeenCalledWith('local:sameHr')
+    expect(storageRmMock).not.toHaveBeenCalled()
     expect(storage.get('local:unrelated')).toEqual({ keep: true })
-    expect(storage.get('local:sameHrResetVersion')).toBe('1.3.38')
     expect(storage.get('local:sameHr')).toEqual({
-      '10001': [expect.objectContaining({ id: 'new-hr', origin: 'delivery' })],
+      '10001': [oldRecord, expect.objectContaining({ id: 'new-hr', origin: 'delivery' })],
     })
 
-    await expect(step.fn({ data }, createCtx())).rejects.toThrow('本周已投递给相同招聘者')
-    expect(storageRmMock).toHaveBeenCalledOnce()
+    await expect(step.fn({ data }, createCtx())).rejects.toThrow('14 天内已投递给相同招聘者')
   })
 
   it('migrates the legacy company list and allows three distinct jobs before limiting the company', async () => {
@@ -400,7 +394,7 @@ describe('useApplying handles greeting flow', () => {
 
     const blocked = { ...createJobData(), encryptBrandId: 'brand-a', encryptJobId: 'job-4' }
     await expect(step.fn({ data: blocked }, createCtx())).rejects.toThrow(
-      '同公司15天内已投递3个不同岗位',
+      '同公司已投递3个不同岗位，距该公司最近一次建联满15天后重置',
     )
     expect(storageState).toEqual({
       '10001': [
@@ -1154,7 +1148,13 @@ describe('useApplying handles greeting flow', () => {
     })
     enqueuePendingGreetingMock.mockResolvedValue(pending)
     getPendingGreetingMock.mockResolvedValue(pending)
-    claimPendingGreetingForFallbackMock.mockResolvedValue(undefined)
+    claimPendingGreetingForFallbackMock.mockImplementation(async () => {
+      getPendingGreetingMock.mockResolvedValue({
+        ...pending,
+        status: { stage: 'handed-off', channel: 'ChatWebsocket' },
+      })
+      return undefined
+    })
 
     const ctx = createCtx()
     ctx.aiGreetingMessages = ['您好']
@@ -1275,7 +1275,10 @@ describe('useApplying handles greeting flow', () => {
         } else {
           expect(settled).toBe(false)
           expect(removePendingGreetingMock).not.toHaveBeenCalled()
-          getPendingGreetingMock.mockResolvedValue(undefined)
+          getPendingGreetingMock.mockResolvedValue({
+            ...pending,
+            status: { stage: 'handed-off', channel: 'ChatWebsocket' },
+          })
           await vi.advanceTimersByTimeAsync(500)
           expect(await result).toBeUndefined()
           expect(ctx.greetingSend.ok).toBe(true)

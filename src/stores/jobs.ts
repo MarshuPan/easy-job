@@ -54,18 +54,18 @@ export interface DeliveryJobMetadata {
 }
 export type MyJobListData = bossZpJobItemData & {
   card?: bossZpDetailData & bossZpCardData
-  status: {
-    status: JobStatus
-    msg: string
-    setStatus: (status: JobStatus, msg?: string) => void
+  status: JobState & {
+    setStatus: (status: JobStatus, msg?: string, sameHrEligibleAt?: number) => void
   }
   getCard: () => Promise<bossZpCardData>
 } & DeliveryJobMetadata
 
-type PersistedJobStatus = {
-  status?: JobStatus
-  msg?: string
+type JobState = {
+  status: JobStatus
+  msg: string
+  sameHrEligibleAt?: number
 }
+type PersistedJobStatus = Partial<JobState>
 
 type PersistedSourceJob = bossZpJobItemData &
   DeliveryJobMetadata & {
@@ -105,6 +105,20 @@ const jobStatusFinality: Record<string, number> = {
   success: 6,
 }
 
+function shouldRecheckSameHr(
+  previous: Pick<PersistedSourceJob, 'status' | 'encryptBossId' | 'fetchedAt'>,
+  recruiterId: string,
+  fetchedAt: number,
+) {
+  const eligibleAt = safeNumber(previous.status?.sameHrEligibleAt)
+  return (
+    previous.status?.status === 'filtered' &&
+    eligibleAt > 0 &&
+    fetchedAt > safeNumber(previous.fetchedAt) &&
+    (fetchedAt >= eligibleAt || (recruiterId !== '' && recruiterId !== previous.encryptBossId))
+  )
+}
+
 function isOutstandingSourceJob(job: PersistedSourceJob) {
   const status = job.status?.status
   return (
@@ -141,7 +155,7 @@ function limitPersistedSourceJobs(jobs: PersistedSourceJob[]) {
  *
  * 多个标签页各自持有内存副本，直接覆写会丢掉对方的岗位及其投递状态——被丢掉的
  * 已投递岗位会重新变成待处理，从而被重复投递。按 encryptJobId 合并：
- * 入池顺序取更早的（保持 FIFO），状态取更终态的一方。
+ * 入池顺序取更早的（保持 FIFO），状态取更终态的一方。新列表凭据可使已到期的同 HR 结论重新参与筛选。
  */
 export function mergeSourcePoolSnapshots(
   stored: PersistedSourcePools | null,
@@ -177,17 +191,34 @@ export function mergeSourcePoolSnapshots(
         merged.set(job.encryptJobId, job)
         continue
       }
-      const existingFinality = jobStatusFinality[existing.status?.status ?? 'pending'] ?? 0
-      const candidateFinality = jobStatusFinality[job.status?.status ?? 'pending'] ?? 0
       const existingFetchedAt = safeNumber(existing.fetchedAt)
       const candidateFetchedAt = safeNumber(job.fetchedAt)
       const credentialWinner = candidateFetchedAt > existingFetchedAt ? job : existing
+      const newestFetchedAt = Math.max(existingFetchedAt, candidateFetchedAt)
+      const existingStatus = shouldRecheckSameHr(
+        existing,
+        credentialWinner.encryptBossId,
+        newestFetchedAt,
+      )
+        ? undefined
+        : existing.status
+      const candidateStatus = shouldRecheckSameHr(
+        job,
+        credentialWinner.encryptBossId,
+        newestFetchedAt,
+      )
+        ? undefined
+        : job.status
+      const existingFinality = jobStatusFinality[existingStatus?.status ?? 'pending'] ?? 0
+      const candidateFinality = jobStatusFinality[candidateStatus?.status ?? 'pending'] ?? 0
       const statusWinner =
         candidateFinality > existingFinality
-          ? job
+          ? candidateStatus
           : candidateFinality < existingFinality
-            ? existing
-            : credentialWinner
+            ? existingStatus
+            : credentialWinner === job
+              ? candidateStatus
+              : existingStatus
       // 同一份旧凭据上，只要任一标签页已经发现访问失败，就必须继续阻塞；真正刷新列表会带来
       // 更晚的 fetchedAt，届时由新凭据明确解除标记。这样既不会丢刷新，也不会被旧标签页回退。
       const credentialRefreshRequired =
@@ -231,7 +262,7 @@ export function mergeSourcePoolSnapshots(
         credentialRefreshRequired,
         credentialRefreshDeferred,
         credentialRefreshReason: credentialWinner.credentialRefreshReason,
-        status: statusWinner.status,
+        status: statusWinner,
       })
     }
     sources[source] = limitPersistedSourceJobs([...merged.values()])
@@ -291,7 +322,7 @@ function isJobStatus(value: unknown): value is JobStatus {
   )
 }
 
-function normalizePersistedStatus(status?: PersistedJobStatus): Required<PersistedJobStatus> {
+function normalizePersistedStatus(status?: PersistedJobStatus): JobState {
   if (status?.status === 'running') {
     return {
       status: 'warn',
@@ -301,6 +332,8 @@ function normalizePersistedStatus(status?: PersistedJobStatus): Required<Persist
   return {
     status: isJobStatus(status?.status) ? status.status : 'pending',
     msg: typeof status?.msg === 'string' ? status.msg : '未开始',
+    sameHrEligibleAt:
+      status?.status === 'filtered' ? safeNumber(status.sameHrEligibleAt) || undefined : undefined,
   }
 }
 
@@ -430,6 +463,7 @@ function toPersistedSourceJob(job: MyJobListData): PersistedSourceJob {
     status: {
       status: status.status,
       msg: status.msg,
+      sameHrEligibleAt: status.sameHrEligibleAt,
     },
   }
 }
@@ -812,10 +846,12 @@ export class JobList {
           : cacheCheck
             ? `${cacheCheck.message} (缓存)`
             : '未开始',
-        setStatus: (status: JobStatus, msg?: string) => {
+        sameHrEligibleAt: restoredStatus.sameHrEligibleAt,
+        setStatus: (status: JobStatus, msg?: string, sameHrEligibleAt?: number) => {
           const target = this._map[item.encryptJobId] ?? val
           target.status.status = status
           target.status.msg = msg ?? ''
+          target.status.sameHrEligibleAt = sameHrEligibleAt
           this.markDeliveryQueueChanged()
           this.queuePersistSourcePools()
         },
@@ -1077,6 +1113,8 @@ export class JobList {
   }
 
   private refreshRuntimeJob(target: MyJobListData, item: bossZpJobItemData) {
+    const fetchedAt = Date.now()
+    const recheckSameHr = shouldRecheckSameHr(target, item.encryptBossId, fetchedAt)
     // A page refresh only replaces the platform payload. Queue ownership and
     // credential recovery metadata belong to the pooled runtime job and must
     // survive that replacement; otherwise the next recovery loses its source
@@ -1095,7 +1133,8 @@ export class JobList {
     }
     Object.assign(target, toPlainSourceJob(item))
     Object.assign(target, queueMetadata)
-    target.fetchedAt = Date.now()
+    target.fetchedAt = fetchedAt
+    if (recheckSameHr) target.status.setStatus('pending', '等待重新筛选')
     return target
   }
 
@@ -1210,14 +1249,14 @@ export class JobList {
           const saved = await counter.storageGet<unknown>(storageKey, null)
           if (isPersistedSourcePools(saved)) stored = saved
         } catch (error) {
-          // 读失败会让本次写入退化成整体覆写，也就是跨标签页丢岗位的老问题。
-          // 必须留痕：否则它会以「投递池莫名变少」的形式出现，且无从追查。
+          // 当前页快照已写入会话存储。拿不到其他页的快照时，等下次保存再合并。
           useLog().info(
             '投递池',
-            `合并前读取失败，本次退化为整体覆写（可能丢失其他标签页的岗位）：${
+            `合并前读取失败，已保留原投递池，等待下次保存重试：${
               error instanceof Error ? error.message : String(error)
             }`,
           )
+          throw error
         }
         if (storageKey !== this._activeSourcePoolsStorageKey) return
         const merged = mergeSourcePoolSnapshots(stored, snapshot)

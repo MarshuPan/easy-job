@@ -1,3 +1,4 @@
+import { SAME_HR_WINDOW_DAYS } from '@/composables/useApplying/sameHrPolicy'
 import {
   DEFAULT_AI_FILTERING_SCORE,
   DEFAULT_AI_GREETING_PROMPT,
@@ -40,11 +41,11 @@ export const formInfoData: FormInfoData = {
   sameCompanyFilter: {
     label: '相同公司过滤',
     'data-help':
-      '同一公司15天内最多投递3个不同岗位，同一JD不会重复投递；记录按账号保存在浏览器本地',
+      '同公司最多投 3 个不同岗位，同一岗位不重复。距该公司最近一次成功建联满 15 天后一起重置。记录按账号保存在浏览器本地。',
   },
   sameHrFilter: {
     label: '相同Hr过滤',
-    'data-help': '招聘者 ID 永久保留；同一自然周最多投递一次，跨周允许再次投递。',
+    'data-help': `从最近一次成功建立沟通起算，满 ${SAME_HR_WINDOW_DAYS} 天可再次投递同一招聘者的岗位。`,
   },
   useCache: {
     label: '启用缓存',

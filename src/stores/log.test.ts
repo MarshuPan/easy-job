@@ -314,6 +314,51 @@ describe('useLog persistence', () => {
     expect(persisted.has(recordsKey('account-a', dayOf(Date.now())))).toBe(false)
   })
 
+  it('retains IDs for two events with the same timestamp and title across reload', async () => {
+    const { store } = await loadLog()
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+    store.info('任务', 'one')
+    store.info('任务', 'two')
+    const ids = store.events.value.map((item) => item.eventId)
+    expect(new Set(ids).size).toBe(2)
+    await store.flush()
+    expect((await loadLog()).store.events.value.map((item) => item.eventId)).toEqual(ids)
+  })
+
+  it('saves a run message without reading, writing or replacing clean job records', async () => {
+    const { store } = await loadLog()
+    const job = makeJob() as any
+    store.startDelivery(job, { listData: job } as any)
+    await store.flush()
+    const records = store.data.value
+    storageGetMock.mockClear()
+    storageSetMock.mockClear()
+    store.info('运行消息', '普通消息')
+    await store.flush()
+    await store.flush()
+    expect(store.data.value).toBe(records)
+    expect(storageGetMock.mock.calls.map(([key]) => key)).toEqual([eventsKey('account-a')])
+    expect(storageSetMock.mock.calls.map(([key]) => key)).toEqual([eventsKey('account-a')])
+  })
+
+  it('keeps both tabs’ jobs after a failed merge read and a retry', async () => {
+    const { store } = await loadLog()
+    const job = makeJob('page-a') as any
+    store.startDelivery(job, { listData: job } as any)
+    seedRecords('account-a', [{ ...interruptedRecord({}), job: makeJob('page-b') }])
+    const read = storageGetMock.getMockImplementation()!
+    storageGetMock.mockImplementationOnce(read).mockRejectedValueOnce(new Error('read failed'))
+    await expect(store.flush()).rejects.toThrow('read failed')
+    expect(storageSetMock).not.toHaveBeenCalled()
+    expect(storedRecords('account-a')[0].job.encryptJobId).toBe('page-b')
+    await store.flush()
+    expect(
+      storedRecords('account-a')
+        .map((item) => item.job.encryptJobId)
+        .sort(),
+    ).toEqual(['page-a', 'page-b'])
+  })
+
   it('mirrors complete delivery diagnostics for local test analysis', async () => {
     const { store } = await loadLog()
     const job = makeJob() as any
@@ -725,6 +770,23 @@ describe('useLog persistence', () => {
     expect(store.data.value[0]).toMatchObject({
       state_name: '结果不确定',
       data: { retryable: false, state: '结果未知' },
+    })
+  })
+
+  it('isolates an interrupted legacy draft without segment receipts instead of restarting the whole greeting', async () => {
+    seedRecords('account-a', [
+      interruptedRecord({
+        deliveryStage: '正在打招呼',
+        greetingId: 'legacy',
+        aiGreetingMessages: ['一', '二', '三'],
+        publish: { ok: true, attempts: 1, phase: 'confirmed' },
+      }),
+    ])
+    const { store } = await loadLog()
+    expect(store.data.value[0].data).toMatchObject({
+      retryable: false,
+      state: '结果未知',
+      greetingSend: { detail: { resultUnknown: true } },
     })
   })
 

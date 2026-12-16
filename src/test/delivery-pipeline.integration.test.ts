@@ -496,6 +496,49 @@ describe('local simulation of the delivery workflow across internal boundaries',
     vi.unstubAllGlobals()
   })
 
+  it('initializes an existing account with empty search through the real config service and storage guard', async () => {
+    const { createDefaultStoredConfigState, createDefaultDeliverySettings } =
+      await import('@/config/defaults')
+    const { CONFIG_STORAGE_KEY } = await import('@/config/types')
+    const state = createDefaultStoredConfigState()
+    const settings = createDefaultDeliverySettings()
+    settings.jobRules.sources.recommendEnabled = true
+    settings.jobRules.sources.searchEnabled = true
+    settings.jobRules.sources.expectationsInitialized = true
+    settings.jobRules.sources.enabledExpectations = [
+      { id: 'sample', positionName: '示例职位', locationName: '示例城市', salaryDesc: '10-20K' },
+    ]
+    state.accountSettings['10001'] = settings
+    state.configRevision = 8
+    fixture.storage.set(CONFIG_STORAGE_KEY, copy(state))
+    const { useConf } = await vi.importActual<typeof import('@/stores/conf')>('@/stores/conf')
+    const { initializeConfigWithRuntimeRetry } = await import('@/utils/configInitialization')
+    const { setBridgeToken } = await import('@/message/contentScript')
+    setBridgeToken('fixture-bridge')
+    const conf = useConf()
+    await initializeConfigWithRuntimeRetry(() => conf.confInit())
+    expect(conf.isLoaded).toBe(true)
+    expect(conf.readiness?.configRevision).toBe(8)
+    expect(conf.formData.searchConditions).toMatchObject({ directions: [], city: '', salary: '' })
+    const { buildDeliveryQueueConfigScope } = await import('@/delivery/configSnapshot')
+    const scope = buildDeliveryQueueConfigScope(conf.formData)
+    expect(scope).toMatchObject({
+      groupEnabled: true,
+      enabledGroupTargetIds: ['recommend', 'sample'],
+      searchEnabled: false,
+    })
+    const { jobList } = await import('@/stores/jobs')
+    await jobList.setAccountScope('10001')
+    jobList.setConfigScope(scope)
+    fixture.pages.push(listJob())
+    await jobList.initJobList(conf.formData)
+    expect(jobList.list).toHaveLength(1)
+    const { usePager } = await import('@/pages/zhipin/hooks/usePager')
+    await usePager().initPager()
+    expect(fixture.storage.get(CONFIG_STORAGE_KEY)).toEqual(state)
+    expect(fixture.publishTimes).toHaveLength(0)
+  })
+
   it('runs start, pause during AI, continue and stop through the real coordinator and delivery pipeline', async () => {
     const { form, stats, pool, common, log } = await initialize()
     form.jobSources = {
@@ -561,6 +604,79 @@ describe('local simulation of the delivery workflow across internal boundaries',
       expect(record.data?.greetingSend?.ok).toBe(true)
       expect(fixture.publishTimes).toHaveLength(1)
       expect(fixture.send).toHaveBeenCalledTimes(3)
+    } finally {
+      wrapper.unmount()
+      await flushPromises()
+    }
+  })
+
+  it('restores only the remaining batch rest, respects pause, then records a new deadline after one communication', async () => {
+    const { form, stats } = await initialize()
+    form.jobSources = {
+      searchEnabled: false,
+      recommendEnabled: true,
+      enabledExpectIds: [],
+      expectationsInitialized: true,
+    }
+    form.deliveryLimit = { group: 100, search: 0 }
+    form.delay.batchSize = 1
+    form.delay.batchRestMinutes = 10
+    const { buildDeliveryConfigSnapshot } = await import('@/delivery/configSnapshot')
+    const { counter } = await import('@/message')
+    const { default: OperationPanel } = await import('@/pages/zhipin/components/OperationPanel.vue')
+    const { usePager } = await import('@/pages/zhipin/hooks/usePager')
+    await usePager().initPager()
+    const expectations = document.createElement('div')
+    expectations.className = 'c-expect-select'
+    expectations.innerHTML = '<button class="synthesis active">推荐</button>'
+    document.body.append(expectations)
+    const dueAt = Date.now() + 60_000
+    const checkpoint = {
+      accountUid: '10001',
+      id: 'rest-task',
+      startedAt: Date.now() - 900_000,
+      currentIndex: 0,
+      batchRest: { startedAt: dueAt - 600_000, dueAt, successCount: 30 },
+      poolWarmup: { completed: true, attemptedStepIndexes: [], lowWaterArmed: true },
+      steps: [{ source: 'group', url: location.href, status: 'running', pagesDone: 0 }],
+    }
+    const owner = { uid: '10001', runId: checkpoint.id, workerId: 'closed-page' }
+    await counter.deliveryTaskStart({
+      ...owner,
+      checkpoint,
+      configSnapshot: buildDeliveryConfigSnapshot(form, 0),
+    })
+    await counter.deliveryTaskRelease(owner)
+    const wrapper = mount(OperationPanel)
+    const button = (label: string) =>
+      wrapper.findAll('button').find((item) => item.text() === label)
+    const readTask = () => counter.deliveryTaskRead('10001')
+    try {
+      await untilPipeline(() => button('暂停') != null)
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(fixture.publishTimes).toHaveLength(0)
+      expect(fixture.aiRequests).toHaveLength(0)
+      await button('暂停')!.trigger('click')
+      await untilPipeline(async () => (await readTask())?.status === 'paused')
+      expect((await readTask())?.checkpoint).toMatchObject({ batchRest: { dueAt } })
+      vi.setSystemTime(dueAt + 30_000)
+      window.dispatchEvent(new Event('pageshow'))
+      await flushPromises()
+      expect((await readTask())?.status).toBe('paused')
+      await button('继续')!.trigger('click')
+      await untilPipeline(
+        async () => ((await readTask())?.checkpoint as any)?.batchRest?.dueAt > dueAt,
+      )
+      const rest = ((await readTask())!.checkpoint as any).batchRest
+      expect(rest.dueAt - rest.startedAt).toBe(600_000)
+      expect(rest.successCount).toBe(1)
+      expect(fixture.publishTimes).toHaveLength(1)
+      expect(fixture.send).toHaveBeenCalledTimes(3)
+      expect(stats.todayData).toMatchObject({ total: 1, success: 1 })
+      await button('暂停')!.trigger('click')
+      await untilPipeline(() => button('结束') != null)
+      await button('结束')!.trigger('click')
+      await untilPipeline(async () => (await readTask())?.status === 'stopped')
     } finally {
       wrapper.unmount()
       await flushPromises()
@@ -653,6 +769,96 @@ describe('local simulation of the delivery workflow across internal boundaries',
       await flushPromises()
     }
   })
+
+  it.each(['handoff', 'pause', 'account-change'])(
+    'protects the real pre-publish wait during %s',
+    async (mode) => {
+      const { form, stats, common, pool } = await initialize({
+        customText: '测试问候',
+        filtering: false,
+      })
+      form.jobSources = {
+        searchEnabled: false,
+        recommendEnabled: true,
+        enabledExpectIds: [],
+        expectationsInitialized: true,
+      }
+      form.deliveryLimit = { group: 100, search: 0 }
+      form.delay.deliveryInterval = form.delay.deliveryIntervalMax = 30
+      const { counter } = await import('@/message')
+      const { usePager } = await import('@/pages/zhipin/hooks/usePager')
+      await usePager().initPager()
+      const expectations = document.createElement('div')
+      expectations.className = 'c-expect-select'
+      expectations.innerHTML = '<button class="synthesis active">推荐</button>'
+      document.body.append(expectations)
+      const { default: OperationPanel } =
+        await import('@/pages/zhipin/components/OperationPanel.vue')
+      const wrapper = mount(OperationPanel)
+      const button = (label: string) =>
+        wrapper.findAll('button').find((item) => item.text() === label)
+      try {
+        await untilPipeline(() => button('开始投递') != null)
+        await button('开始投递')!.trigger('click')
+        await untilPipeline(() =>
+          fixture.diagnostics.some(
+            (e) => e.data?.message === '投递节奏核对' && e.data?.detail?.phase === 'before-publish',
+          ),
+        )
+        const owner = (await counter.deliveryTaskRead('10001'))!
+        const now = Date.now()
+        if (mode === 'handoff') {
+          // Let time pass without running the old page's timers.
+          vi.setSystemTime(now + 61_000)
+          const result = await counter.deliveryTaskClaim({
+            uid: '10001',
+            runId: owner.runId,
+            workerId: 'boss-tab-42:new-owner',
+          })
+          expect(result.accepted).toBe(true)
+          window.dispatchEvent(new Event('pageshow'))
+          await untilPipeline(() => !common.deliverLock)
+          expect(await counter.deliveryTaskRead('10001')).toMatchObject({
+            workerId: 'boss-tab-42:new-owner',
+            status: 'running',
+            revision: result.task!.revision,
+          })
+        } else if (mode === 'account-change') {
+          Object.assign(window, { _PAGE: { uid: '10002' } })
+          vi.setSystemTime(now + 61_000)
+          window.dispatchEvent(new Event('pageshow'))
+          await untilPipeline(() => !common.deliverLock)
+          expect(
+            fixture.diagnostics.some((e) => e.data?.detail?.conflict === 'account-changed'),
+          ).toBe(true)
+          expect(await counter.deliveryTaskRead('10002')).toBeNull()
+          expect((await counter.deliveryTaskRead('10001'))?.runId).toBe(owner.runId)
+        } else {
+          await button('暂停')!.trigger('click')
+          await untilPipeline(
+            async () => (await counter.deliveryTaskRead('10001'))?.status === 'paused',
+          )
+          expect(Date.now() - now).toBeLessThan(1000)
+        }
+        expect(fixture.publishTimes).toHaveLength(0)
+        expect(fixture.send).not.toHaveBeenCalled()
+        expect(stats.todayData.success).toBe(0)
+        expect(pool.listBySource('group')[0].status.status).toBe('wait')
+        if (mode === 'pause') {
+          await untilPipeline(() => button('继续') != null)
+          await button('继续')!.trigger('click')
+          await untilPipeline(() => fixture.send.mock.calls.length === 1)
+          expect(fixture.publishTimes).toHaveLength(1)
+          expect(stats.todayData.success).toBe(1)
+          await button('结束')!.trigger('click')
+          await untilPipeline(() => !common.deliverLock)
+        }
+      } finally {
+        wrapper.unmount()
+        expectations.remove()
+      }
+    },
+  )
 
   it('keeps another page lease during a real registration race and takes over only after expiry', async () => {
     const { form, stats } = await initialize()
@@ -785,6 +991,133 @@ describe('local simulation of the delivery workflow across internal boundaries',
     })
   })
 
+  it.each(['handed-off', 'queued', 'missing', 'sending', 'wrong-recipient'] as const)(
+    'reconciles the second segment from persisted storage on reload with a %s receipt',
+    async (stage) => {
+      const { form, pool, log, deliver, stats } = await initialize()
+      const item = pool.listBySource('group')[0]
+      let saved: [string, any[]] | undefined
+      // Take the actual on-disk snapshot at the second external action.
+      fixture.send
+        .mockImplementationOnce(() => {})
+        .mockImplementationOnce(() => {
+          const day = [...fixture.storage.entries()].find(
+            ([key, value]) =>
+              key.startsWith('local:agent-delivery-records:') &&
+              Array.isArray(value) &&
+              value.some((v) => v?.data?.publish?.ok),
+          )
+          saved = copy(day)
+          throw new Error('page unloaded')
+        })
+      await finish(deliver.jobListHandle([{ item, source: 'group' }], form))
+      expect(saved).toBeDefined()
+      await log.setAccountScope('10002')
+      const [key, day] = saved!
+      const interrupted = day.find((row) => row.data?.publish?.ok).data
+      const { pendingId, index } = interrupted.greetingSend.inFlight
+      expect(index).toBe(2)
+      fixture.storage.set(key, day)
+      const { pendingGreetingKey } = await import('@/composables/useWebSocket/pendingGreeting')
+      if (stage !== 'missing') {
+        fixture.storage.set(pendingGreetingKey, [
+          {
+            id: pendingId,
+            greetingId: interrupted.greetingId,
+            segmentIndex: index,
+            type: 'ai',
+            fromUid: '10001',
+            toUid: stage === 'wrong-recipient' ? 'other' : '20002',
+            toName: 'fixture-hr',
+            createdAt: Date.now() - 600_000,
+            content: messages[1],
+            status: {
+              stage: stage === 'wrong-recipient' ? 'handed-off' : stage,
+              channel: 'ChatWebsocket',
+              observedAt: Date.now(),
+            },
+          },
+        ])
+      }
+      await log.setAccountScope('10001')
+      fixture.send.mockClear()
+      await finish(deliver.jobListHandle([], form))
+      await finish(deliver.jobListHandle([], form))
+      const restored = log.data.value.find((row) => row.data?.publish?.ok)!.data!
+      const { AwesomeMessage } = await import('@/composables/useWebSocket/type')
+      const texts = fixture.send.mock.calls.map(
+        ([message]) =>
+          (AwesomeMessage.decode(message.msg) as unknown as TechwolfChatProtocol).messages?.[0]
+            ?.body?.text,
+      )
+      if (stage === 'queued' || stage === 'handed-off') {
+        expect(texts).toEqual(messages.slice(stage === 'queued' ? 1 : 2))
+        expect(restored.greetingSend).toMatchObject({ ok: true, messageCount: 3 })
+        expect(restored.greetingSend?.messages?.filter((v) => v.ok).map((v) => v.index)).toEqual([
+          1, 2, 3,
+        ])
+        expect(fixture.storage.has(pendingGreetingKey)).toBe(false)
+      } else {
+        expect(texts).toEqual([])
+        expect(restored.greetingSend?.detail).toMatchObject({ resultUnknown: true })
+        expect(restored.retryable).toBe(false)
+      }
+      expect(fixture.publishTimes).toHaveLength(1)
+      expect(stats.todayData).toMatchObject({ total: 1, success: 1 })
+    },
+  )
+
+  it('does not retry or overwrite a greeting already completed by another page', async () => {
+    const { form, pool, log, deliver } = await initialize()
+    const item = pool.listBySource('group')[0]
+    await finish(deliver.jobListHandle([{ item, source: 'group' }], form))
+    const record = log.data.value.find((row) => row.data?.publish?.ok)!
+    const old = copy(record.data)
+    old.greetingSend = {
+      type: 'ai',
+      ok: false,
+      progressVersion: 1,
+      messages: old.greetingSend.messages.slice(0, 1),
+    }
+    old.retryable = true
+    old.deliveryStage = '投递失败'
+    record.data = old
+    record.updatedAt = record.createdAt
+    await finish(deliver.jobListHandle([], form))
+    expect(fixture.send).toHaveBeenCalledTimes(3)
+    expect(log.data.value.find((row) => row.data?.publish?.ok)?.data?.greetingSend?.ok).toBe(true)
+    const late = log.data.value.find((row) => row.data?.publish?.ok)!
+    log.touchDelivery(late, old)
+    await log.flush()
+    expect(log.data.value.find((row) => row.data?.publish?.ok)?.data?.greetingSend?.ok).toBe(true)
+    expect(fixture.publishTimes).toHaveLength(1)
+  })
+
+  it('persists the first handoff and reserves the next segment before handing it to the channel', async () => {
+    const { form, pool, deliver, stats } = await initialize()
+    const item = pool.listBySource('group')[0]
+    let snapshot: any
+    fixture.send
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => {
+        snapshot = [...fixture.storage.values()]
+          .filter(Array.isArray)
+          .flat()
+          .find((entry) => entry?.data?.publish?.ok)?.data?.greetingSend
+        throw new Error('channel interrupted')
+      })
+    await finish(deliver.jobListHandle([{ item, source: 'group' }], form))
+    expect(snapshot).toMatchObject({
+      ok: false,
+      messages: [{ index: 1, ok: true }],
+      inFlight: { index: 2 },
+    })
+    await finish(deliver.jobListHandle([], form))
+    expect(fixture.publishTimes).toHaveLength(1)
+    expect(fixture.send).toHaveBeenCalledTimes(2)
+    expect(stats.todayData).toMatchObject({ total: 1, success: 1 })
+  })
+
   it('carries four historical, matched and generated facts through to sending and durable records', async () => {
     const { form, log, stats, pool, deliver } = await initialize()
     const item = pool.listBySource('group')[0]
@@ -848,7 +1181,7 @@ describe('local simulation of the delivery workflow across internal boundaries',
     await finish(deliver.jobListHandle([{ item, source: 'group' }], form))
     expect(fixture.sequence.filter((step) => step === 'publish')).toHaveLength(1)
     expect(fixture.send).toHaveBeenCalledTimes(3)
-    // A different JD with the same HR is filtered in this natural week.
+    // A different JD by the same recruiter shares the rolling interval.
     fixture.pages.splice(0, 1, listJob('same-hr-job', 'another-brand'))
     await pool.initJobList(form)
     pool.captureCurrentPageToDeliveryPool('group')
@@ -858,8 +1191,27 @@ describe('local simulation of the delivery workflow across internal boundaries',
     expect(
       log.data.value.find((record) => record.job?.encryptJobId === 'same-hr-job')?.data
         ?.failureReason,
-    ).toContain('本周')
+    ).toBe('14 天内已投递给相同招聘者')
     expect(fixture.sequence.filter((step) => step === 'publish')).toHaveLength(1)
+    expect(fixture.send).toHaveBeenCalledTimes(3)
+    expect(JSON.stringify(fixture.storage.get('local:pipeline-cache'))).not.toContain('same-hr-job')
+
+    const eligibleAt = fixture.publishTimes[0] + 14 * 24 * 60 * 60 * 1000
+    expect(sameHrJob.status.sameHrEligibleAt).toBe(eligibleAt)
+    vi.setSystemTime(eligibleAt - 1)
+    fixture.pages.splice(0, 1, listJob('same-hr-job', 'another-brand'))
+    await pool.initJobList(form)
+    expect(pool.get('same-hr-job')?.status.status).toBe('filtered')
+
+    vi.setSystemTime(eligibleAt)
+    fixture.pages.splice(0, 1, listJob('same-hr-job', 'another-brand'))
+    await pool.initJobList(form)
+    pool.captureCurrentPageToDeliveryPool('group')
+    expect(sameHrJob.status.status).toBe('pending')
+    await finish(deliver.jobListHandle([{ item: sameHrJob, source: 'group' }], form))
+    expect(sameHrJob.status.status).toBe('success')
+    expect(fixture.publishTimes).toHaveLength(2)
+    expect(fixture.send).toHaveBeenCalledTimes(6)
   })
 
   it('keeps the job and quota untouched on 502, then continues once without duplicate contact', async () => {

@@ -293,6 +293,36 @@ describe('DeliveryTaskCoordinator', () => {
     })
   })
 
+  it('requires a new claim after handoff even if the new owner has gone idle', async () => {
+    const coordinator = new DeliveryTaskCoordinator(memoryStorage().adapter)
+    const a = startRequest()
+    await coordinator.start(a, 1000)
+    const b = { uid: a.uid, runId: a.runId, workerId: 'worker-b' }
+    expect((await coordinator.claim(b, 20000)).accepted).toBe(true)
+    const progress = checkpoint('run-a', { currentIndex: 5 })
+    await coordinator.checkpoint({ ...b, checkpoint: progress }, 21000)
+    expect(await coordinator.checkpoint(a, 40000)).toMatchObject({
+      accepted: false,
+      conflict: 'worker-owned',
+    })
+    expect((await coordinator.read(a.uid, 40001))?.checkpoint).toEqual(progress)
+    expect((await coordinator.checkpoint(a, 40002)).accepted).toBe(false)
+    expect(await coordinator.claim(a, 40003)).toMatchObject({
+      accepted: true,
+      task: { checkpoint: progress },
+    })
+  })
+
+  it('allows the unchanged owner to renew after a delayed wake', async () => {
+    const coordinator = new DeliveryTaskCoordinator(memoryStorage().adapter)
+    const request = startRequest()
+    await coordinator.start(request, 1000)
+    expect(await coordinator.checkpoint(request, 65000)).toMatchObject({
+      accepted: true,
+      task: { workerId: request.workerId, status: 'running' },
+    })
+  })
+
   it('rejects a mismatched or malformed checkpoint before it reaches storage', async () => {
     const storage = memoryStorage()
     const coordinator = new DeliveryTaskCoordinator(storage.adapter)

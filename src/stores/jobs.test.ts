@@ -169,6 +169,42 @@ function job(overrides: Partial<bossZpJobItemData> = {}) {
   } as bossZpJobItemData
 }
 
+it('merges rediscovered jobs past the HR interval while preserving completed deliveries', () => {
+  const original = { ...job(), fetchedAt: 100 }
+  const saved = {
+    date: '2026-12-15',
+    updatedAt: 100,
+    sources: {
+      group: [
+        { ...original, status: { status: 'filtered' as const, sameHrEligibleAt: 200 } },
+        { ...original, encryptJobId: 'sent', status: { status: 'success' as const } },
+      ],
+      search: [],
+    },
+  }
+  const rediscovered = (fetchedAt: number) => ({
+    ...saved,
+    updatedAt: fetchedAt,
+    sources: {
+      group: [
+        { ...original, fetchedAt, status: { status: 'pending' as const } },
+        { ...original, encryptJobId: 'sent', fetchedAt, status: { status: 'pending' as const } },
+      ],
+      search: [],
+    },
+  })
+  expect(mergeSourcePoolSnapshots(saved, rediscovered(199)).sources.group[0].status).toMatchObject({
+    status: 'filtered',
+    sameHrEligibleAt: 200,
+  })
+  for (const merged of [
+    mergeSourcePoolSnapshots(saved, rediscovered(200)),
+    mergeSourcePoolSnapshots(rediscovered(200), saved),
+  ]) {
+    expect(merged.sources.group.map((item) => item.status?.status)).toEqual(['pending', 'success'])
+  }
+})
+
 function detail(overrides: Partial<bossZpDetailData> = {}) {
   return {
     bossInfo: {
@@ -574,7 +610,7 @@ describe('JobList', () => {
     )
   })
 
-  it('logs when the pre-merge read fails and the write degrades to an overwrite', async () => {
+  it('preserves the other tab on a failed merge read and merges on retry', async () => {
     const list = new JobList()
     list.setDeliveryPoolCaptureEnabled(true)
     window.history.replaceState({}, '', '/web/geek/jobs?query=AI%20产品经理')
@@ -582,11 +618,22 @@ describe('JobList', () => {
     await list.initJobList({ useCache: { value: false } } as any)
     list.captureCurrentPageToDeliveryPool('search', undefined, 'AI 产品经理')
 
+    const other = new JobList()
+    other.setDeliveryPoolCaptureEnabled(true)
+    vueJobList.length = 0
+    vueJobList.push(job({ encryptJobId: 'other-job' }))
+    await other.initJobList({ useCache: { value: false } } as any)
+    other.captureCurrentPageToDeliveryPool('search', undefined, 'AI 产品经理')
+    await other.flushSourcePools()
+    const saved = storageData.get(sourcePoolsStorageKey)
     storageGetMock.mockRejectedValueOnce(new Error('storage unavailable'))
     logInfoMock.mockClear()
-    await list.flushSourcePools()
+    await expect(list.flushSourcePools()).rejects.toThrow('storage unavailable')
+    expect(storageData.get(sourcePoolsStorageKey)).toEqual(saved)
 
     expect(logInfoMock).toHaveBeenCalledWith('投递池', expect.stringContaining('合并前读取失败'))
+    await list.flushSourcePools()
+    expect((storageData.get(sourcePoolsStorageKey) as any).sources.search).toHaveLength(2)
   })
 
   it('does not let a second tab overwrite jobs persisted by the first', async () => {

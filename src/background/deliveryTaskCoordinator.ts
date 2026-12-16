@@ -800,7 +800,10 @@ export class DeliveryTaskCoordinator {
           },
         }
       }
-      if (ownsLiveWorker(current, request.workerId, now)) {
+      // Only claim can transfer ownership. A delayed checkpoint/release must
+      // never become a claim just because another worker's lease expired.
+      // A sleeping owner may renew if no one has taken or released its work.
+      if (stored.workerId !== request.workerId) {
         return {
           changed: current !== stored,
           result: {

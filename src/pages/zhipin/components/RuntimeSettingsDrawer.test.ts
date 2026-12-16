@@ -387,8 +387,8 @@ describe('runtime settings drawer', () => {
 
     expect(text).toContain('已沟通 / 好友状态')
     expect(text).toContain('同公司去重')
-    expect(text).toContain('15 天内最多投递 3 个不同岗位')
-    expect(text).toContain('同一 JD 不重复')
+    expect(text).toContain('同公司最多投 3 个不同岗位，同一岗位不重复')
+    expect(text).toContain('距该公司最近一次成功建联满 15 天后一起重置')
     expect(text).toContain('同 HR 去重')
     expect(text).toContain('猎头岗位')
     expect(text).toContain('工作内容')

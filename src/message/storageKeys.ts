@@ -13,7 +13,6 @@ const allowedStorageKeySet = new Set([
   'local:pending-greetings',
   'local:sameCompany',
   'local:sameHr',
-  'local:sameHrResetVersion',
   'local:web-geek-job-DeliveryLogs',
   'local:web-geek-job-FormData',
   'local:web-geek-job-SourcePools',

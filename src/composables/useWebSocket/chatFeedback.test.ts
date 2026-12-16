@@ -161,6 +161,37 @@ describe('chat feedback observer', () => {
     stop()
   })
 
+  it('processes one batch without scanning the entire list or losing nested text changes', async () => {
+    const list = document.createElement('main')
+    document.body.append(list)
+    const row = (id: number) => {
+      const element = document.createElement('div')
+      element.dataset.messageId = 'msg-' + id
+      element.className = 'message-item-other'
+      element.innerHTML = '<span><b>text</b></span>'
+      return element
+    }
+    list.append(...Array.from({ length: 100 }, (_, i) => row(i)))
+    startChatFeedbackObserver()
+    append.mockClear()
+    const queries = vi.spyOn(list, 'querySelectorAll')
+    list.append(...Array.from({ length: 10 }, (_, i) => row(100 + i)))
+    await Promise.resolve()
+    expect(append).toHaveBeenCalledTimes(10)
+    expect(queries).not.toHaveBeenCalled()
+    const first = list.firstElementChild as HTMLElement
+    first.dataset.messageId = 'reused'
+    first.querySelector('b')!.firstChild!.textContent = 'new text'
+    await Promise.resolve()
+    expect(append).toHaveBeenCalledTimes(11)
+    expect(append).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ messageId: 'reused', text: 'new text' }),
+      }),
+    )
+    queries.mockRestore()
+  })
+
   it('keeps observing when the account becomes available after startup', async () => {
     getUserId.mockReturnValueOnce(null).mockReturnValue('account-2')
     const stop = startChatFeedbackObserver()

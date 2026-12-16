@@ -1,133 +1,96 @@
 import { describe, expect, it } from 'vitest'
 
-import {
-  getNaturalWeekKey,
-  hasSameHr,
-  normalizeSameHrStore,
-  recordSameHr,
-  resetSameHrHistoryOnce,
-  sameHrResetMarkerKey,
-  sameHrResetVersion,
-} from './sameHrPolicy'
+import { getSameHrEligibleAt, normalizeSameHrStore, recordSameHr } from './sameHrPolicy'
 
-const monday = new Date('2026-10-26T10:00:00')
-const sunday = new Date('2026-11-01T23:00:00')
-const nextMonday = new Date('2026-11-02T00:00:00')
+const dayMs = 24 * 60 * 60 * 1000
+const firstDelivery = new Date('2026-11-01T23:00:00').getTime()
+const nextMonday = new Date('2026-11-02T00:00:00').getTime()
 
-describe('same-HR weekly policy', () => {
-  it('clears only the HR history once for the reset rollout', async () => {
-    const values = new Map<string, unknown>([['local:sameHr', { account: [{ id: 'hr-1' }] }]])
-    const removed: string[] = []
-    const storage = {
-      storageGet: async <T>(key: string, fallback: T) =>
-        values.has(key) ? (values.get(key) as T) : fallback,
-      storageRm: async (key: string) => {
-        removed.push(key)
-        values.delete(key)
-      },
-      storageSet: async <T>(key: string, value: T) => {
-        values.set(key, value)
-      },
-    }
+describe('same-HR rolling window', () => {
+  it('blocks across calendar weeks until a full 14 days have elapsed', () => {
+    const store = recordSameHr({}, 'account', 'hr-1', firstDelivery)
+    const eligibleAt = firstDelivery + 14 * dayMs
 
-    await expect(resetSameHrHistoryOnce(storage)).resolves.toBe(true)
-    await expect(resetSameHrHistoryOnce(storage)).resolves.toBe(false)
-    expect(removed).toEqual(['local:sameHr'])
-    expect(values.get(sameHrResetMarkerKey)).toBe(sameHrResetVersion)
-    expect(values.has('local:sameHr')).toBe(false)
+    expect(getSameHrEligibleAt(store, 'account', 'hr-1', nextMonday)).toBe(eligibleAt)
+    expect(getSameHrEligibleAt(store, 'account', 'hr-1', eligibleAt - 1)).toBe(eligibleAt)
+    expect(getSameHrEligibleAt(store, 'account', 'hr-1', eligibleAt)).toBeUndefined()
+    expect(getSameHrEligibleAt(store, 'account', 'hr-1', eligibleAt + 1)).toBeUndefined()
+    expect(getSameHrEligibleAt(store, 'account', 'hr-2', nextMonday)).toBeUndefined()
+    expect(getSameHrEligibleAt(store, 'other-account', 'hr-1', nextMonday)).toBeUndefined()
   })
 
-  it('keeps legacy IDs permanently without inventing a current-week delivery', () => {
-    const migrated = normalizeSameHrStore({ account: ['hr-1', 'hr-1'] }, monday)
-    expect(migrated).toEqual({
-      store: {
-        account: [
-          {
-            id: 'hr-1',
-            date: '',
-            deliveredAt: 0,
-            week: '',
-            origin: 'legacy-unknown',
-          },
-        ],
-      },
-      migrated: true,
-    })
-    expect(hasSameHr(migrated.store, 'account', 'hr-1', monday)).toBe(false)
-    expect(hasSameHr(migrated.store, 'account', 'hr-1', nextMonday)).toBe(false)
-  })
+  it('uses the latest confirmed delivery and preserves all distinct timestamps', () => {
+    const first = recordSameHr({}, 'account', 'hr-1', firstDelivery)
+    const lastDelivery = firstDelivery + 15 * dayMs
+    let store = recordSameHr(first, 'account', 'hr-1', lastDelivery)
+    store = recordSameHr(store, 'account', 'hr-1', lastDelivery + 1_000)
 
-  it('records only a recruiter once for the current natural week', () => {
-    let store = {} as ReturnType<typeof recordSameHr>
-    store = recordSameHr(store, 'account', 'hr-1', monday)
-    store = recordSameHr(store, 'account', 'hr-1', sunday)
-    expect(store.account).toHaveLength(1)
-    expect(store.account[0]).toMatchObject({
-      id: 'hr-1',
-      week: getNaturalWeekKey(monday),
-      origin: 'delivery',
-    })
-    expect(hasSameHr(store, 'account', 'hr-2', sunday)).toBe(false)
-  })
-
-  it('allows the same recruiter again after the week changes and keeps both timestamps', () => {
-    const first = recordSameHr({}, 'account', 'hr-1', sunday)
-    const next = recordSameHr(first, 'account', 'hr-1', nextMonday)
-    expect(next.account).toHaveLength(2)
-    expect(next.account.map((item) => item.week)).toEqual(['2026-10-26', '2026-11-02'])
-  })
-
-  it('migrates the 1.3.29 day record without dropping its ID', () => {
-    const migrated = normalizeSameHrStore(
-      { account: { date: '2026-10-28', ids: ['hr-1'] } },
-      nextMonday,
+    expect(store.account.map((record) => record.deliveredAt)).toEqual([
+      firstDelivery,
+      lastDelivery,
+      lastDelivery + 1_000,
+    ])
+    expect(recordSameHr(store, 'account', 'hr-1', lastDelivery)).toBe(store)
+    expect(getSameHrEligibleAt(store, 'account', 'hr-1', lastDelivery + 14 * dayMs)).toBe(
+      lastDelivery + 14 * dayMs + 1_000,
     )
-    expect(migrated.store.account[0]).toMatchObject({
-      id: 'hr-1',
-      date: '2026-10-28',
-      week: '2026-10-26',
-      origin: 'legacy-day',
-    })
-    expect(hasSameHr(migrated.store, 'account', 'hr-1', nextMonday)).toBe(false)
   })
 
-  it('quarantines already-materialized legacy batches from the previous migration bug', () => {
-    const fallbackAt = monday.getTime() + 1234
-    const migrated = normalizeSameHrStore(
-      {
-        account: [
-          { id: 'hr-1', date: '2026-10-26', deliveredAt: fallbackAt, week: '2026-10-26' },
-          { id: 'hr-2', date: '2026-10-26', deliveredAt: fallbackAt, week: '2026-10-26' },
-        ],
-      },
-      monday,
-    )
-
+  it('keeps legacy IDs without inventing a delivery time', () => {
+    const migrated = normalizeSameHrStore({
+      account: ['hr-1', 'hr-1', { id: 'hr-2', date: '2026-02-30', origin: 'delivery' }],
+    })
     expect(migrated.migrated).toBe(true)
     expect(migrated.store.account).toEqual([
       { id: 'hr-1', date: '', deliveredAt: 0, week: '', origin: 'legacy-unknown' },
       { id: 'hr-2', date: '', deliveredAt: 0, week: '', origin: 'legacy-unknown' },
     ])
-    expect(hasSameHr(migrated.store, 'account', 'hr-1', monday)).toBe(false)
+    expect(getSameHrEligibleAt(migrated.store, 'account', 'hr-1', nextMonday)).toBeUndefined()
+    expect(getSameHrEligibleAt(migrated.store, 'account', 'hr-2', nextMonday)).toBeUndefined()
   })
 
-  it('keeps older records with distinct timestamps as dated deliveries', () => {
-    const migrated = normalizeSameHrStore(
-      {
-        account: [
-          { id: 'hr-1', date: '2026-10-26', deliveredAt: monday.getTime(), week: '2026-10-26' },
+  it('uses the original date when migrating a 1.3.29 daily record', () => {
+    const { store, migrated } = normalizeSameHrStore({
+      account: { date: '2026-10-28', ids: ['hr-1'] },
+    })
+    const deliveredAt = new Date('2026-10-28T12:00:00').getTime()
+    expect(migrated).toBe(true)
+    expect(store.account[0]).toMatchObject({ id: 'hr-1', deliveredAt, origin: 'legacy-day' })
+    expect(getSameHrEligibleAt(store, 'account', 'hr-1', nextMonday)).toBe(deliveredAt + 14 * dayMs)
+  })
+
+  it('keeps batch-migrated unknown IDs out of the rolling window', () => {
+    const { store, migrated } = normalizeSameHrStore({
+      account: [
+        { id: 'hr-1', date: '2026-11-01', deliveredAt: firstDelivery, week: '2026-10-26' },
+        { id: 'hr-2', date: '2026-11-01', deliveredAt: firstDelivery, week: '2026-10-26' },
+      ],
+    })
+    expect(migrated).toBe(true)
+    expect(store.account).toEqual([
+      { id: 'hr-1', date: '', deliveredAt: 0, week: '', origin: 'legacy-unknown' },
+      { id: 'hr-2', date: '', deliveredAt: 0, week: '', origin: 'legacy-unknown' },
+    ])
+    expect(getSameHrEligibleAt(store, 'account', 'hr-1', nextMonday)).toBeUndefined()
+  })
+
+  it('uses the timestamps from earlier versions regardless of the stored week', () => {
+    const { store } = normalizeSameHrStore({
+      account: {
+        records: [
+          { id: 'hr-1', date: '2026-11-01', deliveredAt: firstDelivery, week: '2026-10-19' },
           {
             id: 'hr-2',
-            date: '2026-10-26',
-            deliveredAt: monday.getTime() + 1000,
+            date: '2026-11-01',
+            deliveredAt: firstDelivery + 1_000,
             week: '2026-10-26',
           },
         ],
       },
-      monday,
+    })
+    expect(store.account.every((record) => record.origin === 'delivery')).toBe(true)
+    expect(getSameHrEligibleAt(store, 'account', 'hr-1', nextMonday)).toBe(
+      firstDelivery + 14 * dayMs,
     )
-
-    expect(migrated.store.account.every((record) => record.origin === 'delivery')).toBe(true)
-    expect(hasSameHr(migrated.store, 'account', 'hr-1', monday)).toBe(true)
   })
 })

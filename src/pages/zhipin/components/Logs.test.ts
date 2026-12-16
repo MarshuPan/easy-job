@@ -1,5 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick, reactive } from 'vue'
 
 import Logs from './Logs.vue'
 
@@ -68,7 +69,7 @@ vi.mock('@/stores/log', async () => {
       }
       return {
         data: recordData,
-        events: eventData,
+        events: reactive(eventData),
         runtimeData,
         clear,
       }
@@ -89,7 +90,7 @@ vi.mock('@/ui/instrument', () => ({
   },
   AgentSwitch: {
     name: 'AgentSwitch',
-    props: ['modelValue'],
+    props: ['modelValue', 'size'],
     emits: ['update:modelValue'],
     template:
       '<input data-test="diagnostics" type="checkbox" :checked="modelValue" @change="$emit(\'update:modelValue\', $event.target.checked)" />',
@@ -173,6 +174,27 @@ describe('Logs', () => {
       'danger / AI匹配度: AI匹配度评估失败',
     )
     expect(wrapper.findAll('.console-log__summary')[0]!.attributes('aria-expanded')).toBe('true')
+  })
+
+  it('reuses rows and keeps expansion with the same event even within one millisecond', async () => {
+    const event = { ...initialEvents[0], createdAt: Date.now() }
+    const data = reactive(eventData)
+    data.value = [{ ...event, eventId: 'first', message: 'one' }]
+    const wrapper = mount(Logs)
+    const row = wrapper.get('article')
+    await row.get('button').trigger('click')
+    data.value = [{ ...event, eventId: 'second', message: 'two' }, { ...data.value[0] }]
+    await nextTick()
+    expect(wrapper.findAll('article')[1].element).toBe(row.element)
+    expect(wrapper.get('pre').text()).toContain('one')
+    await wrapper.setProps({ visible: false })
+    data.value = [{ ...event, eventId: 'third', message: 'three' }, ...data.value]
+    await nextTick()
+    expect(wrapper.find('article').exists()).toBe(false)
+    await wrapper.setProps({ visible: true })
+    expect(wrapper.get('article').text()).toContain('three')
+    expect(wrapper.get('pre').text()).toContain('one')
+    wrapper.unmount()
   })
 
   it('shows only the newest 200 entries', () => {

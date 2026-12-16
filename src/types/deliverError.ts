@@ -17,6 +17,15 @@ export class RepeatError extends AgentDeliveryError {
   }
 }
 
+export class SameHrRepeatError extends RepeatError {
+  constructor(
+    message: string,
+    readonly eligibleAt: number,
+  ) {
+    super(message)
+  }
+}
+
 export class JobTitleError extends AgentDeliveryError {
   constructor(message: string, options?: ErrorOptions) {
     super(message, 'warning', options)

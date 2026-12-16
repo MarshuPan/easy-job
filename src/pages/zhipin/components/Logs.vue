@@ -1,6 +1,6 @@
 <script lang="ts" setup>
 import { ChevronRight, Copy, ScrollText, Trash2 } from 'lucide-vue-next'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import type { log, logData } from '@/stores/log'
 import { isDiagnosticsEnabled, newestRunEvents, setDiagnosticsEnabled, useLog } from '@/stores/log'
@@ -10,11 +10,26 @@ import { safeStringify } from '@/utils/safeJson'
 import InstrumentEmptyState from './InstrumentEmptyState.vue'
 
 // 运行日志只展示运行事件和 AI 请求诊断；岗位的处理过程在「投递记录」里看。
+const props = withDefaults(defineProps<{ visible?: boolean }>(), { visible: true })
 const logStore = useLog()
 const logs = computed(() =>
-  newestRunEvents([...logStore.events.value, ...(logStore.runtimeData?.value ?? [])]),
+  props.visible
+    ? newestRunEvents([...logStore.events.value, ...(logStore.runtimeData?.value ?? [])])
+    : [],
 )
-const expandedEntries = ref<Set<number>>(new Set())
+const expandedEntries = ref(new Set<string>())
+const legacyIds = new WeakMap<log, string>()
+function entryId(item: log) {
+  if (item.eventId) return item.eventId
+  const id = legacyIds.get(item) ?? crypto.randomUUID()
+  legacyIds.set(item, id)
+  return id
+}
+watch(logs, (items) => {
+  if (!props.visible || !expandedEntries.value.size) return
+  const active = new Set(items.map(entryId))
+  for (const id of expandedEntries.value) if (!active.has(id)) expandedEntries.value.delete(id)
+})
 const diagnostics = ref(isDiagnosticsEnabled())
 
 function toggleDiagnostics(value: boolean) {
@@ -26,8 +41,14 @@ function stateType(state: log['state']) {
   return state === 'info' ? 'primary' : state
 }
 
+const clock = new Intl.DateTimeFormat('zh-CN', {
+  hour12: false,
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+})
 function formatTime(createdAt: number) {
-  return new Date(createdAt).toLocaleTimeString('zh-CN', { hour12: false })
+  return Number.isFinite(createdAt) ? clock.format(createdAt) : ''
 }
 
 function logLines(item: log) {
@@ -102,15 +123,13 @@ function stringify(value: unknown) {
   return safeStringify(value)
 }
 
-function isExpanded(index: number) {
-  return expandedEntries.value.has(index)
+function isExpanded(item: log) {
+  return expandedEntries.value.has(entryId(item))
 }
 
-function toggleEntry(index: number) {
-  const next = new Set(expandedEntries.value)
-  if (next.has(index)) next.delete(index)
-  else next.add(index)
-  expandedEntries.value = next
+function toggleEntry(item: log) {
+  const id = entryId(item)
+  if (!expandedEntries.value.delete(id)) expandedEntries.value.add(id)
 }
 
 function clearLogs() {
@@ -120,7 +139,7 @@ function clearLogs() {
 </script>
 
 <template>
-  <div class="console-log">
+  <div v-if="props.visible" class="console-log">
     <div class="console-log__toolbar instrument-view-toolbar">
       <strong class="console-log__count">运行日志 · {{ logs.length }}</strong>
       <div class="console-log__actions">
@@ -156,16 +175,16 @@ function clearLogs() {
     </InstrumentEmptyState>
     <div v-else class="console-log__body instrument-frame">
       <article
-        v-for="(item, index) in logs"
-        :key="`${item.createdAt}-${index}`"
+        v-for="item in logs"
+        :key="entryId(item)"
         class="console-log__entry"
-        :class="{ 'is-expanded': isExpanded(index) }"
+        :class="{ 'is-expanded': isExpanded(item) }"
       >
         <button
           class="console-log__summary"
           type="button"
-          :aria-expanded="isExpanded(index)"
-          @click="toggleEntry(index)"
+          :aria-expanded="isExpanded(item)"
+          @click="toggleEntry(item)"
         >
           <ChevronRight class="console-log__chevron" :size="16" aria-hidden="true" />
           <span class="console-log__time">{{ formatTime(item.createdAt) }}</span>
@@ -177,7 +196,7 @@ function clearLogs() {
             <span v-if="item.message" class="console-log__message">{{ item.message }}</span>
           </span>
         </button>
-        <pre v-if="isExpanded(index)" class="console-log__detail">{{ logLines(item) }}</pre>
+        <pre v-if="isExpanded(item)" class="console-log__detail">{{ logLines(item) }}</pre>
       </article>
     </div>
   </div>

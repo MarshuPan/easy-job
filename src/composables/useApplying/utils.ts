@@ -27,6 +27,7 @@ type PublishControl = {
   limitConfirmationAttempted: boolean
   shouldAbort?: () => boolean
   minIntervalMs?: number
+  confirmOwner?: () => Promise<boolean>
 }
 const publishRequestTimeoutMs = 15_000
 
@@ -97,6 +98,7 @@ export async function sendPublishReq(
   // Claim at the actual request boundary, including the cid=1 retry. Waiting
   // for permission must not be recorded as an already dispatched request.
   const acquired = await acquireBossAction('publish', {
+    confirmOwner: state.confirmOwner,
     shouldAbort: state.shouldAbort,
     minIntervalMs: state.minIntervalMs,
     waitLabel: '投递间隔保护（建立沟通前）',
@@ -164,8 +166,12 @@ export async function sendPublishReq(
           }
           params.append('ba', ba)
           params.append('action', 'addf-limit-popup-c')
-          const acquired = await acquireBossAction('publish', { shouldAbort: state.shouldAbort })
-          if (!acquired) throw new DeliveryStoppedError('用户已停止投递，未确认投递限制')
+          const acquired = await acquireBossAction('publish', {
+            shouldAbort: state.shouldAbort,
+            confirmOwner: state.confirmOwner,
+          })
+          if (!acquired || state.shouldAbort?.())
+            throw new DeliveryStoppedError('投递已中断，未确认投递限制')
           await axios({
             url: 'https://www.zhipin.com/wapi/zpCommon/actionLog/geek/chatremind.json',
             method: 'POST',
@@ -181,9 +187,8 @@ export async function sendPublishReq(
           throw new PublishError(`投递限制确认失败]${content}`)
         }
         return sendPublishReq(data, undefined, retries, { cid: 1 }, ctx, {
+          ...state,
           limitConfirmationAttempted: true,
-          shouldAbort: state.shouldAbort,
-          minIntervalMs: state.minIntervalMs,
         })
       } else if (riskSignal === 'daily-limit-reached') {
         addLogTrace(ctx, '投递接口', 'danger', '命中 BOSS 150 位沟通上限')

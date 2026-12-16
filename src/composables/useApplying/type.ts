@@ -3,6 +3,8 @@ import type { logData } from '@/stores/log'
 
 export interface StepArgs {
   data: MyJobListData
+  saveGreetingProgress?: () => Promise<void>
+  confirmOwner?: () => Promise<boolean>
 }
 
 export type Pipeline = Array<Step | Pipeline>

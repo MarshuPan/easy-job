@@ -98,6 +98,8 @@ export interface logData {
   greetingSend?: {
     ok: boolean
     type: 'ai' | 'custom' | 'none'
+    progressVersion?: 1
+    inFlight?: { index: number; pendingId: string }
     channel?: string
     error?: string
     contentLength?: number
@@ -144,6 +146,7 @@ export function addLogTrace(
 export type logState = 'info' | 'success' | 'warning' | 'danger'
 
 export interface log {
+  eventId?: string
   job?: MyJobListData
   title: string
   state: logState
@@ -335,6 +338,23 @@ function finalizeInterruptedDelivery(record: log) {
   }
 
   const interruptedStage = ctx.deliveryStage ?? '待处理'
+  // Older builds could persist a single segment as overall success, or only
+  // the draft, while the chat tab had already sent part of it.
+  if (
+    ctx.publish?.ok === true &&
+    interruptedStage === '正在打招呼' &&
+    ctx.greetingSend?.progressVersion !== 1 &&
+    (ctx.greetingId || ctx.message || ctx.aiGreetingMessages?.length) &&
+    !ctx.greetingSend?.messages?.length &&
+    ctx.greetingSend?.type !== 'none'
+  ) {
+    ctx.greetingSend = {
+      type: ctx.greetingSend?.type ?? 'ai',
+      ...ctx.greetingSend,
+      ok: false,
+      detail: { resultUnknown: true, reason: 'legacy-missing-segment-receipts' },
+    }
+  }
   if (ctx.publish?.ok === true && ctx.greetingSend?.ok !== true) {
     const detail = ctx.greetingSend?.detail
     const resultUnknown =
@@ -497,7 +517,7 @@ function toPersistedJob(
 function toPersistedLogData(logdata: logData | undefined, archived: boolean): logData | undefined {
   if (!logdata) return undefined
   const persistedGreetingSend = logdata.greetingSend
-    ? archived
+    ? archived && !logdata.greetingSend.inFlight && logdata.retryable !== true
       ? (() => {
           const { messages: _messages, ...summary } = logdata.greetingSend
           return summary
@@ -543,7 +563,10 @@ function toPersistedLogData(logdata: logData | undefined, archived: boolean): lo
       // recovery copy is compacted. Archived extension records keep the outcome
       // and counts, while the newest records keep the text for the in-app view.
       greetingSend: persistedGreetingSend,
-      aiGreetingMessages: archived ? undefined : logdata.aiGreetingMessages,
+      aiGreetingMessages:
+        archived && !logdata.greetingSend?.inFlight && logdata.retryable !== true
+          ? undefined
+          : logdata.aiGreetingMessages,
       aiFilteringDecision: logdata.aiFilteringDecision,
       aiGreetingMeta: logdata.aiGreetingMeta,
       greetingWarning: logdata.greetingWarning,
@@ -706,6 +729,8 @@ function localDeliverySummary(record: log) {
     greetingSend: context?.greetingSend
       ? {
           ok: context.greetingSend.ok,
+          progressVersion: context.greetingSend.progressVersion,
+          inFlight: context.greetingSend.inFlight,
           type: context.greetingSend.type,
           channel: localAuditText(context.greetingSend.channel),
           error: localAuditText(context.greetingSend.error),
@@ -785,6 +810,7 @@ function toPersistedLog(record: log, archived = false): log {
 function toPersistedEvent(record: log): log {
   return compactValue(
     {
+      eventId: record.eventId,
       title: record.title,
       state: record.state,
       state_name: record.state_name,
@@ -828,6 +854,7 @@ function enqueuePersistence(operation: () => Promise<void>) {
 }
 
 function getDeliveryLogIdentity(record: log) {
+  if (record.eventId) return record.eventId
   const jobId = record.job?.encryptJobId ?? record.data?.listData?.encryptJobId ?? ''
   // 同一岗位可以有多条记录（不同时间投递），createdAt 参与标识；运行事件没有岗位，用标题兜底。
   return `${jobId}|${record.createdAt}|${jobId ? '' : record.title}`
@@ -842,6 +869,15 @@ function mergeByIdentity(stored: readonly log[], local: readonly log[]) {
     if (existing == null) {
       merged.set(key, record)
       continue
+    }
+    // A late write from a thawed page cannot revoke a completed handoff.
+    if (existing.data?.greetingId && existing.data.greetingId === record.data?.greetingId) {
+      const completed = (row: log) =>
+        row.data?.deliveryStage === '投递成功' && row.data.greetingSend?.ok === true
+      if (completed(existing) !== completed(record)) {
+        if (completed(record)) merged.set(key, record)
+        continue
+      }
     }
     // 同一条记录取更新的一版：updatedAt 缺失时视为未更新过。
     const existingAt = existing.updatedAt ?? existing.createdAt
@@ -867,21 +903,16 @@ function retainedRecordCutoff(records: readonly log[]) {
 }
 
 async function readArray(key: string): Promise<log[]> {
-  try {
-    const saved = await counter.storageGet<log[]>(key, [])
-    return Array.isArray(saved) ? saved : []
-  } catch {
-    return []
-  }
+  const saved = (await counter.storageGet<log[]>(key)) ?? []
+  if (!Array.isArray(saved)) throw new Error('日志存储格式异常，已保留原数据')
+  return saved
 }
 
 async function readRecordDays(uid: string) {
-  try {
-    const saved = await counter.storageGet<string[]>(recordIndexKey(uid), [])
-    return Array.isArray(saved) ? saved.filter((day) => typeof day === 'string') : []
-  } catch {
-    return []
-  }
+  const saved = (await counter.storageGet<string[]>(recordIndexKey(uid))) ?? []
+  if (!Array.isArray(saved) || !saved.every((day) => typeof day === 'string'))
+    throw new Error('岗位记录日期索引异常，已保留原数据')
+  return saved
 }
 
 async function flush() {
@@ -895,9 +926,10 @@ async function flush() {
   if (uid == null) return
   const version = clearVersion
   const today = getCurDay()
-  const days = new Set([...dirtyRecordDays, today])
+  // 运行事件和岗位记录独立保存。仅写消息时不要读写岗位桶或触发记录列表重算。
+  const days = new Set(dirtyRecordDays)
   dirtyRecordDays.clear()
-  const cutoff = retainedRecordCutoff(data.value)
+  const cutoff = days.size ? retainedRecordCutoff(data.value) : undefined
   if (cutoff != null) {
     // 超出总上限的记录分布在最早的几天里，那几天要重写一遍才能真正删掉。
     for (const record of data.value) if (record.createdAt < cutoff) days.add(recordDay(record))
@@ -907,13 +939,14 @@ async function flush() {
   try {
     await enqueuePersistence(async () => {
       await deliveryLogMutex(async () => {
-        const indexedDays = new Set(await readRecordDays(uid))
+        const indexedDays = new Set(days.size ? await readRecordDays(uid) : [])
         let indexChanged = false
         for (const day of days) {
           if (!isRetainedDay(day)) continue
           // 必须在锁内重新读取：另一个标签页可能在本次 flush 之前写入过新记录。
           const stored = (await readArray(recordDayKey(uid, day))).map(restoreLogDataListData)
-          if (version !== clearVersion || uid !== accountUid) return
+          // 清空运行消息不应取消正在保存的岗位。
+          if (uid !== accountUid) return
           const local = data.value.filter((record) => recordDay(record) === day)
           if (stored.length === 0 && local.length === 0) continue
           const merged = mergeDeliveryLogs(stored, local).filter(
@@ -954,7 +987,7 @@ async function flush() {
     })
   } catch (error) {
     for (const day of days) dirtyRecordDays.add(day)
-    if (writeEvents) eventsDirty = true
+    if (writeEvents && version === clearVersion) eventsDirty = true
     throw error
   }
 }
@@ -988,6 +1021,25 @@ async function migrateLegacyLogs(uid: string) {
   await flush()
   await enqueuePersistence(async () => {
     for (const key of keys) await counter.storageRm(key)
+  })
+}
+
+async function refreshGreetingRecords(records: readonly log[]) {
+  const uid = accountUid
+  if (uid == null || !records.length) return
+  const days = new Set(records.map(recordDay))
+  const keys = new Set(records.map(getDeliveryLogIdentity))
+  await enqueuePersistence(async () => {
+    const latest: log[] = []
+    for (const day of days) {
+      const saved = await readArray(recordDayKey(uid, day))
+      for (const row of saved) {
+        if (keys.has(getDeliveryLogIdentity(row)))
+          latest.push(finalizeInterruptedDelivery(restoreLogDataListData(row)))
+      }
+    }
+    if (accountUid !== uid) throw new Error('账号已切换，无法核对招呼语进度')
+    data.value = mergeByIdentity(latest, data.value)
   })
 }
 
@@ -1162,6 +1214,7 @@ export function useLog() {
     detail?: Record<string, unknown>,
   ) => {
     const record: log = {
+      eventId: crypto.randomUUID(),
       title,
       state,
       state_name: runEventStateNames[state],
@@ -1261,6 +1314,7 @@ export function useLog() {
     setAccountScope,
     hydrate,
     hydrateRuntimeLogs,
+    refreshGreetingRecords,
     flush,
     clear,
     add,

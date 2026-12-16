@@ -30,6 +30,21 @@ describe('acquireBossAction', () => {
     await resetActionGate()
   })
 
+  it('does not charge an aborted claim and starts the interval after the ownership check', async () => {
+    vi.useFakeTimers()
+    const before = Date.now()
+    expect(await acquireBossAction('publish', { confirmOwner: async () => false })).toBe(false)
+    expect(await countRecentBossActions(['publish'], 60_000)).toBe(0)
+    const confirmed = await acquireBossAction('publish', {
+      confirmOwner: async () => {
+        vi.setSystemTime(before + 1800)
+        return true
+      },
+    })
+    expect(confirmed).toBe(true)
+    expect(storage.get(actionGateKey)).toEqual([{ kind: 'publish', at: before + 1800 }])
+  })
+
   it('counts only the requested action kinds within the window', async () => {
     // 面板的「列表刷新 N 次/小时」：翻页和切换来源算，详情、投递不算，一小时以前的不算。
     const now = Date.now()

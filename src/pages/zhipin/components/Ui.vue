@@ -21,6 +21,7 @@ import {
   getExtensionRuntimeHealthDiagnostic,
 } from '@/utils/extensionRuntimeHealth'
 import { logger } from '@/utils/logger'
+import { reportPageInitialization } from '@/utils/runtimeObservation'
 import { JOB_UI_VISIBILITY_EVENT } from '@/utils/zhipinRoute'
 
 import { useLauncherDrag } from '../hooks/useLauncherDrag'
@@ -66,6 +67,7 @@ const activeSection = ref<WorkspaceSection>('dashboard')
 const mountedSections = ref<Set<WorkspaceSection>>(new Set(['dashboard']))
 const jobRuntimeReady = ref(false)
 const accountRuntimeReady = ref(false)
+const initializationFailure = ref('')
 let uiMounted = true
 let accountRetryTimer: number | undefined
 let sectionSelectionVersion = 0
@@ -94,6 +96,7 @@ const systemReady = computed(
     conf.readiness?.customGreetingReady !== false,
 )
 const systemStateLabel = computed(() => {
+  if (initializationFailure.value) return initializationFailure.value
   if (!accountRuntimeReady.value) return '正在初始化账号'
   if (!jobRuntimeReady.value) return '正在加载岗位'
   return systemReady.value ? '系统正常' : '需要配置'
@@ -190,6 +193,7 @@ async function waitForAccount() {
 }
 
 onMounted(async () => {
+  const startedAt = Date.now()
   // 通信桥要在最前面确认。后面每一步都靠它，桥断了或版本不一致时，最先炸的是账号数据，
   // 而那条错误只会说「账号数据加载失败」——真正的原因（该重开页面还是重载扩展）被盖住了。
   try {
@@ -202,6 +206,11 @@ onMounted(async () => {
     })
   } catch (e) {
     const diagnostic = getExtensionRuntimeHealthDiagnostic(e)
+    initializationFailure.value = '插件通信失败'
+    void reportPageInitialization(
+      { stage: 'runtime', status: 'failed', error: e, code: diagnostic.code },
+      startedAt,
+    )
     logger.error(`插件运行时不可用 [${diagnostic.code}] ${diagnostic.error}`)
     AgentMessage.error(
       e instanceof ExtensionRuntimeHealthError
@@ -222,12 +231,18 @@ onMounted(async () => {
       jobList.setAccountScope(accountUid),
     ])
   } catch (e) {
+    initializationFailure.value = '账号数据加载失败'
+    void reportPageInitialization(
+      { stage: 'account', status: 'failed', error: e },
+      startedAt,
+      accountUid,
+    )
     logger.error(`初始化账号数据失败：${describeInitFailure(e)}`)
     AgentMessage.error('账号数据加载失败，请刷新后重试')
     return
   }
   try {
-    await initializeConfigWithRuntimeRetry(() => conf.confInit(), {
+    await initializeConfigWithRuntimeRetry(() => conf.confInit(accountUid), {
       onRetry(diagnostic, nextAttempt, maxAttempts) {
         logger.warn(
           `配置初始化通信暂不可用，将进行第 ${nextAttempt}/${maxAttempts} 次尝试 [${diagnostic.code}] ${diagnostic.message}`,
@@ -236,15 +251,32 @@ onMounted(async () => {
     })
   } catch (e) {
     const diagnostic = getConfigInitializationDiagnostic(e)
+    initializationFailure.value = '配置初始化失败'
+    void reportPageInitialization(
+      { stage: 'config', status: 'failed', error: e, code: diagnostic.code },
+      startedAt,
+      accountUid,
+    )
     logger.error(`初始化配置失败 [${diagnostic.code}] ${diagnostic.message}`)
     AgentMessage.error(diagnostic.userMessage)
     return
   }
+  void reportPageInitialization(
+    { stage: 'config', status: 'ready', configRevision: conf.readiness?.configRevision },
+    startedAt,
+    accountUid,
+  )
   try {
     jobList.setConfigScope?.(buildDeliveryQueueConfigScope(conf.formData))
     accountRuntimeReady.value = true
     await jobList.initJobList(conf.formData)
   } catch (e) {
+    initializationFailure.value = '岗位列表初始化失败'
+    void reportPageInitialization(
+      { stage: 'jobs', status: 'failed', error: e },
+      startedAt,
+      accountUid,
+    )
     logger.error(`初始化职位列表失败：${describeInitFailure(e)}`)
     AgentMessage.error('岗位列表初始化失败，请刷新后重试')
     return
@@ -253,7 +285,18 @@ onMounted(async () => {
   try {
     await initPager()
     jobRuntimeReady.value = true
+    void reportPageInitialization(
+      { stage: 'pager', status: 'ready', configRevision: conf.readiness?.configRevision },
+      startedAt,
+      accountUid,
+    )
   } catch (e) {
+    initializationFailure.value = '岗位分页初始化失败'
+    void reportPageInitialization(
+      { stage: 'pager', status: 'failed', error: e },
+      startedAt,
+      accountUid,
+    )
     logger.error(`初始化分页器失败：${describeInitFailure(e)}`)
     AgentMessage.error('岗位分页初始化失败，请刷新后重试')
   }
@@ -465,6 +508,7 @@ function handlePersonalFrameMessage(event: MessageEvent) {
             data-view="dashboard"
           >
             <OperationPanel
+              :visible="panelOpen && activeSection === 'dashboard'"
               :account-ready="accountRuntimeReady"
               :runtime-ready="jobRuntimeReady"
               @open-settings="selectSection('settings')"
@@ -488,8 +532,9 @@ function handlePersonalFrameMessage(event: MessageEvent) {
             class="agent-delivery-view agent-delivery-view--filters"
             data-view="filters"
           >
+            <p v-if="!accountRuntimeReady" role="status">{{ systemStateLabel }}</p>
             <Config
-              v-if="isSectionMounted('filters')"
+              v-else-if="isSectionMounted('filters')"
               :visible="panelOpen && activeSection === 'filters'"
               section="filter"
             />
@@ -499,7 +544,8 @@ function handlePersonalFrameMessage(event: MessageEvent) {
             class="agent-delivery-view agent-delivery-view--settings"
             data-view="settings"
           >
-            <RuntimeSettingsDrawer v-if="isSectionMounted('settings')" />
+            <p v-if="!accountRuntimeReady" role="status">{{ systemStateLabel }}</p>
+            <RuntimeSettingsDrawer v-else-if="isSectionMounted('settings')" />
           </section>
           <section
             v-show="activeSection === 'personal'"
@@ -520,7 +566,10 @@ function handlePersonalFrameMessage(event: MessageEvent) {
             class="agent-delivery-view agent-delivery-view--logs"
             data-view="logs"
           >
-            <Logs v-if="isSectionMounted('logs')" />
+            <Logs
+              v-if="isSectionMounted('logs')"
+              :visible="panelOpen && activeSection === 'logs'"
+            />
           </section>
         </main>
       </div>

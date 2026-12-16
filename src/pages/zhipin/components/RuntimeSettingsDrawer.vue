@@ -14,6 +14,7 @@ import {
   GREETING_TARGET_MIN,
 } from '@/config/greetingLength'
 import { useConf } from '@/stores/conf'
+import { formInfoData } from '@/stores/conf/info'
 import type { FormData } from '@/types/formData'
 import {
   AgentButton,
@@ -433,7 +434,10 @@ defineExpose({ resetRuntimeSettings })
           <label class="instrument-setting-row">
             <span class="instrument-setting-copy">
               <strong>同公司去重</strong>
-              <span>同一家公司 15 天内最多投递 3 个不同岗位，同一 JD 不重复</span>
+              <span
+                >同公司最多投 3 个不同岗位，同一岗位不重复。距该公司最近一次成功建联满 15
+                天后一起重置。</span
+              >
             </span>
             <AgentSwitch v-model="conf.formData.sameCompanyFilter.value" />
           </label>
@@ -441,7 +445,7 @@ defineExpose({ resetRuntimeSettings })
           <label class="instrument-setting-row">
             <span class="instrument-setting-copy">
               <strong>同 HR 去重</strong>
-              <span>本周不重复触达同一招聘者，跨周可再次投递</span>
+              <span>{{ formInfoData.sameHrFilter['data-help'] }}</span>
             </span>
             <AgentSwitch v-model="conf.formData.sameHrFilter.value" />
           </label>

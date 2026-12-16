@@ -175,7 +175,12 @@ describe('pending greeting account scope', () => {
     expect(await queue.getPendingGreeting(ai.id, 'account-b')).toMatchObject({
       status: { stage: 'cancelled' },
     })
-    expect(await queue.getPendingGreeting(custom.id, 'account-b')).toBeUndefined()
+    expect(await queue.getPendingGreeting(custom.id, 'account-b')).toMatchObject({
+      status: { stage: 'handed-off', channel: 'ChatWebsocket' },
+    })
+    await queue.consumePendingGreetings('account-b')
+    expect(sendMessage).toHaveBeenCalledOnce()
+    expect(await queue.claimPendingGreetingForFallback(custom.id, 'account-b')).toBeUndefined()
   })
 
   it('does not read or remove a pending greeting when its UID does not match', async () => {
@@ -257,7 +262,9 @@ describe('pending greeting account scope', () => {
     expect(sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ form_uid: 'account-b' }))
     expect(storageData.get(pendingGreetingKey)).toEqual([
       expect.objectContaining({ id: accountA.id, fromUid: 'account-a' }),
+      expect.objectContaining({ id: accountB.id, fromUid: 'account-b' }),
     ])
+    expect(await removePendingGreeting(accountB.id, 'account-b', true)).toBe(true)
 
     setCurrentUid('account-a')
     vi.advanceTimersByTime(6_000)
@@ -266,6 +273,7 @@ describe('pending greeting account scope', () => {
     ])
     expect(sendMessage).toHaveBeenCalledTimes(2)
     expect(sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ form_uid: 'account-a' }))
+    expect(await removePendingGreeting(accountA.id, 'account-a', true)).toBe(true)
     expect(storageData.has(pendingGreetingKey)).toBe(false)
   })
 
@@ -322,7 +330,7 @@ describe('pending greeting account scope', () => {
       accountInitialized: true,
       formData: { aiGreeting: { enable: false } },
     })
-    vi.advanceTimersByTime(5 * 60_000)
+    vi.advanceTimersByTime(5 * 60_000 - 1)
 
     await expect(consumePendingGreetings('account-a')).resolves.toEqual([
       {
@@ -447,7 +455,7 @@ describe('pending greeting account scope', () => {
       await consumePendingGreetings('account-a')
       vi.advanceTimersByTime(7_000)
     }
-    expect(storageData.has(pendingGreetingKey)).toBe(false)
+    expect(await removePendingGreeting(warmup.id, 'account-a', true)).toBe(true)
 
     const beforeRaceSends = sendMessage.mock.calls.length
     const raced = pendingGreeting('account-a', 'pending-race')
@@ -462,10 +470,12 @@ describe('pending greeting account scope', () => {
     await expect(consumed).resolves.toEqual([{ id: raced.id, ok: true, channel: 'ChatWebsocket' }])
     await expect(claimed).resolves.toBeUndefined()
     expect(sendMessage).toHaveBeenCalledTimes(beforeRaceSends + 1)
+    expect(await removePendingGreeting(raced.id, 'account-a')).toBe(false)
+    expect(await removePendingGreeting(raced.id, 'account-a', true)).toBe(true)
     expect(storageData.has(pendingGreetingKey)).toBe(false)
   })
 
-  it('does not resend when the channel accepted a message but queue removal failed', async () => {
+  it('does not resend when the channel accepted a message but receipt persistence failed', async () => {
     vi.resetModules()
     const freshQueue = await import('./pendingGreeting')
     vi.setSystemTime(new Date('2050-01-01T00:00:00.000Z'))
@@ -478,7 +488,12 @@ describe('pending greeting account scope', () => {
     vi.advanceTimersByTime(7_000)
     await freshQueue.consumePendingGreetings('account-a')
     vi.advanceTimersByTime(7_000)
-    storageRmMock.mockRejectedValueOnce(new Error('storage unavailable'))
+    storageSetMock
+      .mockImplementationOnce(async (key, value) => {
+        storageData.set(key, value)
+        return true
+      })
+      .mockRejectedValueOnce(new Error('storage unavailable'))
 
     await expect(freshQueue.consumePendingGreetings('account-a')).rejects.toThrow(
       'storage unavailable',

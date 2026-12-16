@@ -37,6 +37,7 @@ export interface DeliveryTaskActiveBatch {
 }
 
 export interface DeliveryTask {
+  batchRest?: import('@/delivery/batchRest').BatchRest
   accountUid: string
   id: string
   legacyMigrationPending?: boolean

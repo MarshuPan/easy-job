@@ -14,6 +14,7 @@ const logoUrl = 'chrome-extension://test-extension/icons/logo.png'
 const personalUrl = 'chrome-extension://test-extension/options.html'
 
 const {
+  appendDiagnostic,
   confInit,
   formData,
   hydrateLogs,
@@ -37,6 +38,7 @@ const {
   storageSet,
   userIdState,
 } = vi.hoisted(() => ({
+  appendDiagnostic: vi.fn(async (_event: { data: Record<string, unknown> }) => true),
   confInit: vi.fn(async () => undefined),
   formData: {
     aiFiltering: { enable: true, score: 60 },
@@ -92,7 +94,7 @@ vi.mock('@/stores/conf', () => ({
 
 vi.mock('@/message', () => ({
   probeExtensionRuntimeHealth,
-  counter: { storageGet, storageSet },
+  counter: { storageGet, storageSet, localDiagnosticAppend: appendDiagnostic },
 }))
 
 vi.mock('@/stores/jobs', () => ({
@@ -399,6 +401,52 @@ describe('zhipin popup UI shell', () => {
     expect(logged).not.toContain('[object Object]')
     expect(logged).toContain('Provider unavailable: heartbeat')
     expect(messageError).toHaveBeenCalledWith('账号数据加载失败，请刷新后重试')
+  })
+
+  it('retains the failed config stage and mirrors the error without exposing the account in the payload', async () => {
+    confInit.mockRejectedValueOnce(new Error('storage key is not allowed: test:account-a'))
+    const wrapper = mountUi()
+    await flushPromises()
+    await wrapper.find('.agent-delivery-launcher').trigger('click')
+    expect(wrapper.get('.agent-delivery-workspace__config-state').text()).toBe('配置初始化失败')
+    for (const section of ['岗位规则', '运行配置']) {
+      await menuButton(wrapper, section).trigger('click')
+      expect(wrapper.find('[data-test="filter-config"]').exists()).toBe(false)
+      expect(wrapper.find('[data-test="runtime-settings"]').exists()).toBe(false)
+    }
+    expect(initJobList).not.toHaveBeenCalled()
+    expect(initPager).not.toHaveBeenCalled()
+    expect(appendDiagnostic).toHaveBeenCalledOnce()
+    const event = appendDiagnostic.mock.calls[0][0]
+    expect(event).toMatchObject({
+      stream: 'logs',
+      event: 'runtime.initialization',
+      accountUid: 'account-a',
+      data: {
+        stage: 'config',
+        status: 'failed',
+        code: 'CONFIG_INITIALIZATION_FAILED',
+        error: 'storage key is not allowed: test:[account]',
+        stack: expect.any(String),
+      },
+    })
+    expect(JSON.stringify(event.data)).not.toContain('account-a')
+  })
+
+  it('finishes initialization even if the diagnostic receiver fails', async () => {
+    appendDiagnostic.mockRejectedValueOnce(new Error('local logging offline'))
+    const wrapper = mountUi()
+    await flushPromises()
+    expect(
+      appendDiagnostic.mock.calls.map(([event]) => [event.data.stage, event.data.status]),
+    ).toEqual([
+      ['config', 'ready'],
+      ['pager', 'ready'],
+    ])
+    expect(wrapper.get('[data-test="delivery-console"]').attributes('data-runtime-ready')).toBe(
+      'true',
+    )
+    expect(messageError).not.toHaveBeenCalled()
   })
 
   it('mounts secondary views on first visit and keeps them mounted across navigation', async () => {
@@ -742,14 +790,18 @@ describe('zhipin popup UI shell', () => {
         }),
     )
 
-    mountUi()
+    const wrapper = mountUi()
     await flushPromises()
 
     expect(initJobList).not.toHaveBeenCalled()
 
+    await wrapper.get('.agent-delivery-launcher').trigger('click')
+    await menuButton(wrapper, '运行配置').trigger('click')
+    expect(wrapper.find('[data-test="runtime-settings"]').exists()).toBe(false)
     formData.useCache.value = true
     resolveConfInit?.()
     await flushPromises()
+    expect(wrapper.find('[data-test="runtime-settings"]').exists()).toBe(true)
 
     expect(initJobList).toHaveBeenCalledWith(
       expect.objectContaining({ useCache: expect.objectContaining({ value: true }) }),

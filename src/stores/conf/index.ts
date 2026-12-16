@@ -1,6 +1,6 @@
 import { watchThrottled } from '@vueuse/core'
 import { defineStore } from 'pinia'
-import { reactive, ref, toRaw } from 'vue'
+import { computed, reactive, ref, toRaw } from 'vue'
 
 import type { PublicConfigReadiness } from '@/background/configService'
 import { GREETING_TARGET_MAX, GREETING_TARGET_MIN } from '@/config/greetingLength'
@@ -20,11 +20,11 @@ import { defaultFormData } from './info'
 export * from './info'
 
 export const formDataKey = 'local:web-geek-job-FormData'
-const defaultSearchPresetMigrationVersion = 'v1'
 
 export const useConf = defineStore('conf', () => {
   const formData: FormData = reactive(jsonClone(defaultFormData))
-  const isLoaded = ref(false)
+  const loadedAccountUid = ref<string | null>(null)
+  const isLoaded = computed(() => loadedAccountUid.value !== null)
   const readiness = ref<PublicConfigReadiness | null>(null)
   const aiTaskTimeoutSeconds = ref(180)
   const availableJobExpectations = ref<JobExpectationConfig[]>([])
@@ -220,53 +220,6 @@ export const useConf = defineStore('conf', () => {
     return {}
   }
 
-  function defaultSearchPresetMigrationKey(uid: string) {
-    return `local:agent-delivery-default-search-preset-${defaultSearchPresetMigrationVersion}:${uid}`
-  }
-
-  function isEmptySearchPreset(value: unknown) {
-    if (!isPlainObject(value)) return false
-    const normalized = normalizeSearchConditions(value)
-    return (
-      normalized.directions.length === 0 &&
-      normalized.city === '' &&
-      normalized.salary === '' &&
-      normalized.experience.length === 0 &&
-      normalized.degree.length === 0 &&
-      normalized.jobType.length === 0
-    )
-  }
-
-  async function markDefaultSearchPresetMigrated(uid: string) {
-    try {
-      await counter.storageSet(defaultSearchPresetMigrationKey(uid), true)
-    } catch (error) {
-      logger.warn('记录默认搜索配置迁移状态失败', { error })
-    }
-  }
-
-  async function repairLegacyEmptySearchPreset(
-    uid: string,
-    from: Partial<FormData>,
-  ): Promise<Partial<FormData>> {
-    if (!isEmptySearchPreset(from.searchConditions)) return from
-
-    const migrationKey = defaultSearchPresetMigrationKey(uid)
-    const alreadyMigrated = await counter.storageGet<boolean>(migrationKey, false)
-    if (alreadyMigrated) return from
-
-    const repaired = jsonClone(from)
-    repaired.searchConditions = jsonClone(defaultFormData.searchConditions)
-    readiness.value = await counter.configRuntimeSave(
-      uid,
-      repaired,
-      jsonClone(availableJobExpectations.value),
-    )
-    await markDefaultSearchPresetMigrated(uid)
-    logger.debug('已修复旧版空搜索配置并加载产品经理默认值')
-    return repaired
-  }
-
   function stripPageAiLegacyFields(from: Partial<FormData>) {
     for (const key of ['aiGreeting', 'aiFiltering'] as const) {
       const item = from[key]
@@ -345,11 +298,19 @@ export const useConf = defineStore('conf', () => {
     return String(uid)
   }
 
+  function assertCurrentAccount(uid: string) {
+    if (getActiveUid() !== uid) throw new Error('账号已切换，请刷新后加载当前账号的配置')
+  }
+
   async function loadCanonicalRuntime() {
     const uid = getActiveUid()
+    if (loadedAccountUid.value !== uid) return null
     const runtime = await counter.configRuntime(uid)
-    if (!runtime.accountInitialized) return null
+    if (!runtime.accountInitialized || loadedAccountUid.value !== uid) return null
+    assertCurrentAccount(uid)
     const from = (await formDataHandler(runtime.formData)) ?? runtime.formData
+    if (loadedAccountUid.value !== uid) return null
+    assertCurrentAccount(uid)
     Object.assign(formData, deepmerge<FormData>(defaultFormData, from))
     availableJobExpectations.value = jsonClone(runtime.enabledExpectations ?? [])
     aiTaskTimeoutSeconds.value = runtime.aiTaskTimeoutSeconds
@@ -392,18 +353,22 @@ export const useConf = defineStore('conf', () => {
     refreshCanonicalRuntime(configRevision)
   }
 
-  async function init() {
-    const uid = getActiveUid()
+  async function init(accountUid?: string | number) {
+    loadedAccountUid.value = null
+    const uid = accountUid == null ? getActiveUid() : String(accountUid)
+    assertCurrentAccount(uid)
     const runtime = await counter.configRuntime(uid)
+    assertCurrentAccount(uid)
     let from: Partial<FormData>
     if (runtime.accountInitialized) {
+      // 已保存的空搜索条件合法，例如只用求职期望的账号。初始化不回写搜索预设。
       from = runtime.formData
       availableJobExpectations.value = jsonClone(runtime.enabledExpectations ?? [])
       aiTaskTimeoutSeconds.value = runtime.aiTaskTimeoutSeconds
       readiness.value = runtime.readiness
-      from = await repairLegacyEmptySearchPreset(uid, from)
     } else {
       from = await readPersistedFormData()
+      assertCurrentAccount(uid)
       from = (await formDataHandler(from)) ?? from
       const bootstrap = deepmerge<FormData>(defaultFormData, from)
       // Active custom greetings come from the global tasks, never a dormant legacy switch.
@@ -415,16 +380,19 @@ export const useConf = defineStore('conf', () => {
         bootstrap.aiFiltering.enable = false
         bootstrap.aiGreeting.enable = false
       }
+      assertCurrentAccount(uid)
       readiness.value = await counter.configRuntimeSave(
         uid,
         bootstrap,
         jsonClone(availableJobExpectations.value),
       )
+      assertCurrentAccount(uid)
       from = bootstrap
     }
     from = (await formDataHandler(from)) ?? from
+    assertCurrentAccount(uid)
     Object.assign(formData, deepmerge<FormData>(defaultFormData, from))
-    isLoaded.value = true
+    loadedAccountUid.value = uid
     stopRevisionSubscription ??= onConfigRevisionChanged((configRevision) => {
       if (!isLoaded.value) return
       refreshCanonicalRuntime(configRevision)
@@ -448,6 +416,8 @@ export const useConf = defineStore('conf', () => {
    */
   function persistCurrentFormData() {
     const uid = getActiveUid()
+    // 运行配置按整份表单写入。求职期望同步也会走这里，不能把初始化占位值写回。
+    if (loadedAccountUid.value !== uid) throw new Error('当前账号的配置尚未加载，已取消保存')
     const value = jsonClone(formData)
     const expectations = jsonClone(availableJobExpectations.value)
     pendingPersistRequests += 1
@@ -457,9 +427,6 @@ export const useConf = defineStore('conf', () => {
         const currentUid = useUser().getUserId()
         if (currentUid != null && String(currentUid) === uid) {
           readiness.value = savedReadiness
-        }
-        if (isEmptySearchPreset(value.searchConditions)) {
-          await markDefaultSearchPresetMigrated(uid)
         }
         logger.debug('统一运行配置已保存', {
           configRevision: savedReadiness.configRevision,

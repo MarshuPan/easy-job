@@ -10,7 +10,11 @@ const deliverSource = await readFile(
   'utf8',
 )
 const operationSource = await readFile(
-  new URL('../src/pages/zhipin/components/OperationPanel.vue', import.meta.url),
+  new URL('../src/pages/zhipin/runtime/useDeliveryRuntime.ts', import.meta.url),
+  'utf8',
+)
+const acquisitionSource = await readFile(
+  new URL('../src/pages/zhipin/runtime/deliveryAcquisition.ts', import.meta.url),
   'utf8',
 )
 const pagerSource = await readFile(
@@ -89,13 +93,13 @@ assert.match(
   'a pause RPC interruption should retain and automatically retry the pause intent',
 )
 assert.match(
-  operationSource,
+  acquisitionSource,
   /const currentStep = getCurrentTaskStep\(task\)[\s\S]*const currentSource = currentStep\?\.source[\s\S]*if \(isSameTaskStep\(nextStep, currentStep\)\)[\s\S]*return false/,
   'same-source page continuation should stay in the current run and advance via pager',
 )
 assert.match(
-  operationSource,
-  /nextStep\.source === currentSource && isSameNavigationLocation\(location\.href, nextStep\.url\)[\s\S]*return false/,
+  acquisitionSource,
+  /nextStep\.source === currentSource &&\s+isSameNavigationLocation\(location\.href, nextStep\.url\)[\s\S]*return false/,
   'same-location steps should switch in place without restarting the run',
 )
 assert.match(

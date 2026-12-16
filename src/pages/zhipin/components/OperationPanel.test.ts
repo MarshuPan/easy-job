@@ -479,6 +479,19 @@ describe('operation panel', () => {
     }
   })
 
+  it('keeps the account runtime mounted while the dashboard is hidden', async () => {
+    statistics.updateStatistics.mockClear()
+    const wrapper = mount(OperationPanel, { props: { visible: false } })
+    await flushPromises()
+    expect(wrapper.find('.operation-panel').exists()).toBe(false)
+    expect(statistics.updateStatistics).toHaveBeenCalledOnce()
+    await wrapper.setProps({ visible: true })
+    expect(wrapper.find('.operation-panel').exists()).toBe(true)
+    await wrapper.setProps({ visible: false })
+    expect(statistics.updateStatistics).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
   it('coalesces overlapping statistics refreshes', async () => {
     let resolveUpdate!: () => void
     statistics.updateStatistics.mockImplementationOnce(async () => {

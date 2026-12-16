@@ -246,7 +246,7 @@ export function startChatFeedbackObserver() {
   let observerStarted = false
   let observerStartTimer: number | undefined
 
-  const emitObserverStarted = () => {
+  const emitObserverStarted = (rescan = true) => {
     if (stopped || observerStarted) return
     const accountUid = safeAccountUid()
     if (accountUid == null) return
@@ -262,7 +262,7 @@ export function startChatFeedbackObserver() {
       conversationKey: currentConversationKey(),
       baselineCount: seenKeys.size,
     })
-    scan(root, true)
+    if (rescan) scan(root, true)
   }
 
   const currentConversationKey = () => conversationKeyFromUrl(location.href)
@@ -308,23 +308,28 @@ export function startChatFeedbackObserver() {
   }
 
   scan(root, false)
-  emitObserverStarted()
+  emitObserverStarted(false)
   if (!observerStarted) {
     observerStartTimer = window.setInterval(emitObserverStarted, 1000)
   }
 
   const observer = new MutationObserver((records) => {
     if (stopped) return
+    // A page may append a whole conversation in one mutation. Never rescan
+    // the surrounding list for each row or discard text-only updates.
+    const roots = new Set<Element>()
     for (const record of records) {
-      if (record.type === 'characterData') {
-        if (record.target.parentElement) scan(record.target.parentElement, true)
-        continue
-      }
+      const target = isElement(record.target) ? record.target : record.target.parentElement
+      const enclosingRow = target && findMessageElement(target)
+      if (enclosingRow) roots.add(enclosingRow)
       for (const node of Array.from(record.addedNodes)) {
-        if (node.nodeType === Node.ELEMENT_NODE) scan(node as Element, true)
-        if (node.parentElement) scan(node.parentElement, true)
+        if (isElement(node)) roots.add(node)
       }
-      if (isElement(record.target)) scan(record.target, true)
+    }
+    for (const element of roots) {
+      let parent = element.parentElement
+      while (parent && !roots.has(parent)) parent = parent.parentElement
+      if (!parent) scan(element, true)
     }
   })
   observer.observe(root, { childList: true, subtree: true, characterData: true })

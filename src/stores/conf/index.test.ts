@@ -160,7 +160,7 @@ describe('configuration commands', () => {
     expect(conf.formData.customGreeting).toEqual({ enable: false, value: '固定\n原文' })
   })
 
-  it('loads the product-manager search preset for a first-run account', async () => {
+  it('initializes a first-run account with the current empty search defaults', async () => {
     const conf = useConf()
 
     await conf.confInit()
@@ -183,7 +183,7 @@ describe('configuration commands', () => {
     )
   })
 
-  it('repairs the legacy all-empty canonical search preset once', async () => {
+  it('loads an existing account with empty search conditions without accessing legacy storage or rewriting settings', async () => {
     configRuntime.mockResolvedValueOnce({
       accountInitialized: true,
       aiTaskTimeoutSeconds: 180,
@@ -212,50 +212,10 @@ describe('configuration commands', () => {
 
     await conf.confInit()
 
-    expect(conf.formData.searchConditions).toMatchObject({
-      directions: [...DEFAULT_SEARCH_DIRECTIONS],
-      city: DEFAULT_SEARCH_CITY,
-      salary: DEFAULT_SEARCH_SALARY,
-    })
-    expect(configRuntimeSave).toHaveBeenCalledOnce()
-    expect(storageSet).toHaveBeenCalledWith(
-      'local:agent-delivery-default-search-preset-v1:account-a',
-      true,
-    )
-  })
-
-  it('preserves an intentionally cleared search preset after migration', async () => {
-    storageGet.mockImplementation(async (key: string, fallback?: unknown) =>
-      key === 'local:agent-delivery-default-search-preset-v1:account-a' ? true : fallback,
-    )
-    configRuntime.mockResolvedValueOnce({
-      accountInitialized: true,
-      aiTaskTimeoutSeconds: 180,
-      enabledExpectations: [],
-      formData: {
-        userId: 'account-a',
-        searchConditions: {
-          directions: [],
-          city: '',
-          businessDistricts: [],
-          salary: '',
-          experience: [],
-          degree: [],
-          jobType: [],
-        },
-      },
-      readiness: {
-        configRevision: 5,
-        modelReady: true,
-        resumeReady: true,
-        aiFilteringReady: true,
-        aiGreetingReady: true,
-      },
-    })
-    const conf = useConf()
-
-    await conf.confInit()
-
+    expect(conf.isLoaded).toBe(true)
+    expect(conf.readiness?.configRevision).toBe(5)
+    expect(storageGet).not.toHaveBeenCalled()
+    expect(storageSet).not.toHaveBeenCalled()
     expect(conf.formData.searchConditions).toMatchObject({
       directions: [],
       city: '',
@@ -264,8 +224,52 @@ describe('configuration commands', () => {
     expect(configRuntimeSave).not.toHaveBeenCalled()
   })
 
+  it('saves an intentional clear only through the runtime settings service', async () => {
+    const conf = useConf()
+    await conf.confInit()
+    configRuntimeSave.mockClear()
+    storageSet.mockClear()
+    conf.formData.searchConditions = jsonClone(defaultFormData.searchConditions)
+    expect(await conf.confPersist()).toBe(true)
+    expect(configRuntimeSave).toHaveBeenCalledOnce()
+    expect(storageSet).not.toHaveBeenCalled()
+  })
+
+  it('does not save the placeholder form before startup or after a failed configuration read', async () => {
+    const conf = useConf()
+    expect(await conf.confPersist()).toBe(false)
+    configRuntime.mockRejectedValueOnce(new Error('read failed'))
+    await expect(conf.confInit()).rejects.toThrow('read failed')
+    expect(conf.isLoaded).toBe(false)
+    expect(await conf.confPersist()).toBe(false)
+    expect(configRuntimeSave).not.toHaveBeenCalled()
+  })
+
+  it('rejects a late read when the account changes and permits a fresh initialization', async () => {
+    const conf = useConf()
+    const read = conf.confInit('account-a')
+    userIdState.value = 'account-b'
+    await expect(read).rejects.toThrow('账号已切换')
+    expect(conf.isLoaded).toBe(false)
+    expect(configRuntimeSave).not.toHaveBeenCalled()
+    await conf.confInit('account-b')
+    expect(conf.formData.userId).toBe('account-b')
+    expect(conf.isLoaded).toBe(true)
+  })
+
+  it('blocks a new write to a different account using the previous form', async () => {
+    const conf = useConf()
+    await conf.confInit()
+    configRuntimeSave.mockClear()
+    userIdState.value = 'account-b'
+    expect(await conf.confPersist()).toBe(false)
+    expect(configRuntimeSave).not.toHaveBeenCalled()
+  })
+
   it('persists in-place edits through the canonical background service', async () => {
     const conf = useConf()
+    await conf.confInit()
+    configRuntimeSave.mockClear()
     conf.formData.jobSources.searchEnabled = false
     conf.formData.customGreeting.value = '尚未保存的其他页面草稿'
 
@@ -284,6 +288,10 @@ describe('configuration commands', () => {
 
   it('captures the account and form snapshot when a save is requested', async () => {
     const conf = useConf()
+    await conf.confInit()
+    const before = conf.readiness
+    configRuntimeSave.mockClear()
+    configRuntimeSave.mockResolvedValueOnce({ ...before, configRevision: 2 })
     conf.formData.jobSources.searchEnabled = false
 
     const saving = conf.confPersist()
@@ -298,7 +306,7 @@ describe('configuration commands', () => {
       }),
       [],
     )
-    expect(conf.readiness).toBeNull()
+    expect(conf.readiness).toBe(before)
   })
 
   it('does not let its own revision broadcast overwrite a newer local edit', async () => {

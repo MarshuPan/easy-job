@@ -1,5 +1,6 @@
 import { storage } from '#imports'
 
+import { DiagnosticOutbox, healthKey, queueKey } from './diagnosticOutbox'
 import { enrichFeedback } from './feedbackRegistry'
 
 export type LocalDiagnosticStream = 'logs' | 'deliveries' | 'tasks' | 'feedback'
@@ -28,8 +29,6 @@ export interface LocalDiagnosticEvent {
 }
 
 const LOCAL_LOG_SINK_ENDPOINT = 'http://127.0.0.1:3210/v1/events'
-const LOCAL_LOG_QUEUE_KEY = 'local:agent-delivery-local-log-queue'
-const BATCH_SIZE = 25
 /**
  * 单次后台唤醒最多发送这么多批，避免接收器恢复时长时间占住 service worker。
  * 这不是保留上限；没有收到接收器确认的事件继续留在 outbox，下一次唤醒接着发。
@@ -74,13 +73,11 @@ const blockedKeys = new Set([
   'xsrftoken',
 ])
 
-let queue: LocalDiagnosticEvent[] | undefined
-let queueLoad: Promise<LocalDiagnosticEvent[]> | undefined
+let queueLoad: Promise<DiagnosticOutbox> | undefined
 let mutationQueue: Promise<void> = Promise.resolve()
 let retryAfter = 0
 const sourceSessionId = createEventId()
 let sequence = 0
-const healthKey = 'local:agent-delivery-local-log-health'
 let health = {
   produced: 0,
   acknowledged: 0,
@@ -284,7 +281,6 @@ function splitOversizedEvent(event: LocalDiagnosticEvent): LocalDiagnosticEvent[
 }
 
 async function loadQueue() {
-  if (queue) return queue
   if (!queueLoad) {
     queueLoad = (async () => {
       // Health corruption must not discard the independent durable outbox.
@@ -294,38 +290,52 @@ async function loadQueue() {
         health.lastFailure = 'health-read-failed'
       }
       try {
-        const saved = await storage.getItem<LocalDiagnosticEvent[]>(LOCAL_LOG_QUEUE_KEY, {
-          fallback: [],
-        })
-        queue = Array.isArray(saved) ? saved : []
-        for (const event of queue) rememberAccount(event.accountUid)
+        const outbox = await DiagnosticOutbox.open(rememberAccount)
+        if (!accounts.size) {
+          for (const event of await outbox.peek()) rememberAccount(event.accountUid)
+        }
+        return outbox
       } catch {
         queueLoad = undefined
         health.lastFailure = 'queue-read-failed'
         throw new Error('local diagnostic outbox could not be read')
       }
-      return queue
     })()
   }
   return queueLoad
 }
 
-async function persistQueue() {
+async function persistQueue(queue: DiagnosticOutbox, acknowledged = 0) {
+  const next = acknowledged
+    ? {
+        ...health,
+        acknowledged: health.acknowledged + acknowledged,
+        lastAckAt: Date.now(),
+        lastFailure: '',
+      }
+    : health
   try {
-    await storage.setItem(LOCAL_LOG_QUEUE_KEY, queue ?? [])
-    await storage.setItem(healthKey, { ...health, accounts: [...accounts].slice(-100) })
-    return true
+    await queue.commit({ ...next, accounts: [...accounts].slice(-100) }, acknowledged)
+    health = next
   } catch {
     health.persistFailures += 1
     health.lastFailure = 'storage-write-failed'
     return false
   }
+  try {
+    await queue.clean()
+  } catch {
+    // The receipt is already durable. The saved cursor retries only cleanup.
+    health.persistFailures += 1
+    health.lastFailure = 'storage-cleanup-failed'
+  }
+  return true
 }
 
-async function sendBatch() {
-  const pending = await loadQueue()
+async function sendBatch(pending: DiagnosticOutbox) {
   if (pending.length === 0 || Date.now() < retryAfter) return pending.length === 0
-  const batch = pending.slice(0, BATCH_SIZE)
+  const batch = await pending.peek()
+  if (!batch.length) return false
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 800)
   try {
@@ -339,12 +349,10 @@ async function sendBatch() {
     const receipt = await response.json()
     if (receipt?.ok !== true || receipt.accepted !== batch.length)
       throw new Error('receipt-count-mismatch')
-    pending.splice(0, batch.length)
-    queue = pending
-    health.acknowledged += batch.length
-    health.lastAckAt = Date.now()
-    health.lastFailure = ''
-    await persistQueue()
+    if (!(await persistQueue(pending, batch.length))) {
+      retryAfter = Date.now() + RETRY_COOLDOWN_MS
+      return false
+    }
     retryAfter = 0
     return pending.length === 0
   } catch {
@@ -418,20 +426,20 @@ export function appendLocalDiagnosticEvent(input: LocalDiagnosticEventInput) {
     health.produced += events.length
     // The outbox is durable until the receiver returns an exact accepted count.
     // Do not evict the oldest business event merely because a fixed item count was reached.
-    queue = pending
-    await persistQueue()
-    return sendBatch()
+    if (!(await persistQueue(pending))) return false
+    return sendBatch(pending)
   })
 }
 
 export function flushLocalDiagnosticQueue() {
   return enqueue(async () => {
-    await loadQueue()
+    const queue = await loadQueue()
     if (Date.now() - lastHealthAt >= 60_000) {
+      const oldestQueuedAt = await queue.oldestAt()
       lastHealthAt = Date.now()
       for (const accountUid of accounts) {
         health.produced += 1
-        queue!.push({
+        queue.push({
           schemaVersion: 1,
           id: createEventId(),
           at: Date.now(),
@@ -443,17 +451,17 @@ export function flushLocalDiagnosticQueue() {
           data: {
             ...health,
             scope: 'all-streams-and-accounts',
-            queueLength: queue!.length,
-            oldestQueuedAt: queue![0]?.at,
+            queueLength: queue.length,
+            oldestQueuedAt,
             sourceSessionId,
           },
         })
       }
-      await persistQueue()
     }
+    if (queue.hasStaged && !(await persistQueue(queue))) return false
     // Drain a recovered backlog in bounded batches instead of 25 events per minute.
     for (let batch = 0; batch < MAX_FLUSH_BATCHES; batch++) {
-      if (await sendBatch()) return true
+      if (await sendBatch(queue)) return true
       if (Date.now() < retryAfter) return false
     }
     return false
@@ -462,7 +470,7 @@ export function flushLocalDiagnosticQueue() {
 
 export const localDiagnosticSink = {
   endpoint: LOCAL_LOG_SINK_ENDPOINT,
-  queueKey: LOCAL_LOG_QUEUE_KEY,
+  queueKey,
   /** null means there is no item-count eviction; browser storage errors are surfaced in health. */
   maxQueueLength: null,
   maxFlushBatches: MAX_FLUSH_BATCHES,

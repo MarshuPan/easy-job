@@ -109,9 +109,12 @@ describe('synthetic chat page: account initialization through queue handoff', ()
     expect(sent).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ form_uid: '10001', to_uid: '20002', content: '测试招呼语' }),
     )
-    expect(store.has('local:pending-greetings')).toBe(false)
+    const receipt = await queue.getPendingGreeting('pending-integration', '10001')
+    expect(receipt?.status).toMatchObject({ stage: 'handed-off', channel: 'ChatWebsocket' })
     await vi.advanceTimersByTimeAsync(5000)
     expect(sent).toHaveBeenCalledTimes(1)
+    expect(await queue.removePendingGreeting('pending-integration', '10001', true)).toBe(true)
+    expect(store.has('local:pending-greetings')).toBe(false)
     const stages = append.mock.calls.map(([event]) => (event as any).data?.stage)
     expect(stages).toContain('sending')
     expect(stages).toContain('local-channel-handoff')

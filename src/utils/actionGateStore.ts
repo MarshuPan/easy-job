@@ -110,7 +110,7 @@ async function readEvents() {
  *
  * 记账和判定必须在同一把锁里，否则两个标签页会同时判定「可以发」。
  */
-async function tryClaim(kind: BossActionKind, minIntervalMs = 0) {
+async function tryClaim(kind: BossActionKind, options: AcquireActionOptions) {
   return withGateLock(async () => {
     const storedEvents = await readEvents()
     const now = Date.now()
@@ -121,10 +121,14 @@ async function tryClaim(kind: BossActionKind, minIntervalMs = 0) {
     )
     const waitMs = Math.max(
       waitMsFor(events, kind, now, defaultGateRules),
-      lastAt + minIntervalMs - now,
+      lastAt + normalizedMinIntervalMs(options) - now,
     )
     if (waitMs > 0) return waitMs
-    const next = [...events, { kind, at: now }]
+    // Check the lease only when the action is eligible. Failed handoffs must
+    // not spend a slot, and the interval starts after the confirmation RPC.
+    if (options.confirmOwner && !(await options.confirmOwner())) return false
+    if (options.shouldAbort?.()) return false
+    const next = [...events, { kind, at: Date.now() }]
     memoryEvents = next
     if (storageDegraded) return 0
     const written = await withTimeout(
@@ -140,6 +144,7 @@ async function tryClaim(kind: BossActionKind, minIntervalMs = 0) {
 }
 
 export interface AcquireActionOptions {
+  confirmOwner?: () => Promise<boolean>
   /** Hard interval between requests of this kind; independent of session speed. */
   minIntervalMs?: number
   /** Explain planned pacing separately from platform rate limiting. */
@@ -194,7 +199,7 @@ const gateActionLabels: Record<BossActionKind, string> = {
 /** 拿到名额返回 true，用户停止返回 false，否则返回还要等多久。 */
 async function tryClaimOrAbort(kind: BossActionKind, options: AcquireActionOptions) {
   if (options.shouldAbort?.() === true) return false
-  const waitMs = await tryClaim(kind, normalizedMinIntervalMs(options))
+  const waitMs = await tryClaim(kind, options)
   return waitMs === 0 ? true : waitMs
 }
 

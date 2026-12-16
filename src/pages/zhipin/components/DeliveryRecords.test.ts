@@ -197,6 +197,16 @@ describe('DeliveryRecords', () => {
     removeLog.mockClear()
   })
 
+  it('suspends the table while hidden and resumes with the latest records', async () => {
+    const wrapper = mount(DeliveryRecords, { props: { visible: false } })
+    expect(wrapper.find('tbody').exists()).toBe(false)
+    await wrapper.setProps({ visible: true })
+    expect(wrapper.text()).toContain('第三位岗位')
+    await wrapper.setProps({ visible: false })
+    expect(wrapper.find('tbody').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('renders compact job data columns with normalized delivery statuses', () => {
     const successLog = {
       title: '第一位岗位',

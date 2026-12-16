@@ -38,6 +38,7 @@ import {
   JobDescriptionError,
   RepeatError,
   RetryablePipelineError,
+  SameHrRepeatError,
 } from '@/types/deliverError'
 import type { FormData } from '@/types/formData'
 import { delay } from '@/utils'
@@ -68,16 +69,16 @@ import {
   evaluateSameCompany,
   normalizeSameCompanyStore,
   recordSameCompanyDelivery,
+  SAME_COMPANY_WINDOW_MS,
 } from './sameCompanyPolicy'
 import {
-  getNaturalWeekKey,
-  hasSameHr,
+  getSameHrEligibleAt,
   normalizeSameHrStore,
   recordSameHr,
-  resetSameHrHistoryOnce,
+  SAME_HR_WINDOW_DAYS,
   sameHrStorageMutex,
 } from './sameHrPolicy'
-import type { Handler, StepFactory } from './type'
+import type { Handler, StepFactory, StepArgs } from './type'
 import {
   errorHandle,
   parseFiltering,
@@ -341,8 +342,15 @@ export function handles(runtimeFormData?: FormData) {
         )
         if (decision === 'same-job' || decision === 'company-limit') {
           statistics.todayData.repeat++
+          const lastAt = companyRecords.find(
+            (record) => record.brandId === data.encryptBrandId,
+          )?.lastDeliveredAt
+          const reset = lastAt
+            ? new Date(lastAt + SAME_COMPANY_WINDOW_MS).toLocaleString('zh-CN', { hour12: false })
+            : null
+          const reason = decision === 'same-job' ? '相同JD已投递' : '同公司已投递3个不同岗位'
           throw new RepeatError(
-            decision === 'same-job' ? '相同JD已投递' : '同公司15天内已投递3个不同岗位',
+            reason + (reset ? '，距该公司最近一次建联满15天后重置（' + reset + '）' : ''),
           )
         }
       },
@@ -376,37 +384,19 @@ export function handles(runtimeFormData?: FormData) {
     if (!conf.formData.sameHrFilter.value) {
       return
     }
-    let sameHrStore: ReturnType<typeof normalizeSameHrStore>['store'] | null = null
     let uid: string | number | null = null
-    let storeWeek = ''
-    let resetPromise: Promise<void> | null = null
     return {
       fn: async ({ data }) => {
-        if (resetPromise == null) {
-          resetPromise = sameHrStorageMutex(async () => {
-            await resetSameHrHistoryOnce(counter)
-          })
-        }
-        await resetPromise
         uid ??= useUser().getUserId()
         if (uid == null) {
           throw new RetryablePipelineError('没有获取到uid，无法执行同HR去重')
         }
-        const now = Date.now()
-        const week = getNaturalWeekKey(now)
-        if (sameHrStore == null || storeWeek !== week) {
-          const normalized = normalizeSameHrStore(
-            await counter.storageGet<unknown>(sameHrKey, {}),
-            now,
-          )
-          sameHrStore = normalized.store
-          storeWeek = week
-          if (normalized.migrated) await counter.storageSet(sameHrKey, sameHrStore)
-        }
-        const id = data.encryptBossId
-        if (id != null && hasSameHr(sameHrStore, String(uid), id, now)) {
+        if (!data.encryptBossId) return
+        const { store } = normalizeSameHrStore(await counter.storageGet<unknown>(sameHrKey, {}))
+        const eligibleAt = getSameHrEligibleAt(store, String(uid), data.encryptBossId)
+        if (eligibleAt != null) {
           statistics.todayData.repeat++
-          throw new RepeatError('本周已投递给相同招聘者')
+          throw new SameHrRepeatError(`${SAME_HR_WINDOW_DAYS} 天内已投递给相同招聘者`, eligibleAt)
         }
       },
       afterPublish: async ({ data }) => {
@@ -414,17 +404,15 @@ export function handles(runtimeFormData?: FormData) {
         if (uid == null) {
           throw new RetryablePipelineError('没有获取到uid，无法记录同HR去重')
         }
-        if (data.encryptBossId == null) return
-        const now = Date.now()
+        const recruiterId = data.encryptBossId
+        if (!recruiterId) return
+        const deliveredAt = Date.now()
         await sameHrStorageMutex(async () => {
-          const normalized = normalizeSameHrStore(
+          const { store, migrated } = normalizeSameHrStore(
             await counter.storageGet<unknown>(sameHrKey, {}),
-            now,
           )
-          const next = recordSameHr(normalized.store, String(uid), data.encryptBossId!, now)
-          await counter.storageSet(sameHrKey, next)
-          sameHrStore = next
-          storeWeek = getNaturalWeekKey(now)
+          const next = recordSameHr(store, String(uid), recruiterId, deliveredAt)
+          if (migrated || next !== store) await counter.storageSet(sameHrKey, next)
         })
       },
     }
@@ -676,7 +664,18 @@ export function handles(runtimeFormData?: FormData) {
       throwGreetingResultUnknown(ctx, pendingId, label, undefined)
     }
     assertCurrentGreetingUid(uid)
-    throwGreetingResultUnknown(ctx, pendingId, label, unresolved)
+    return confirmedHandoff(ctx, pendingId, label, unresolved)
+  }
+
+  function confirmedHandoff(
+    ctx: logData,
+    pendingId: string,
+    label: string,
+    pending: Awaited<ReturnType<typeof getPendingGreeting>>,
+  ) {
+    if (pending?.status?.stage === 'handed-off' && pending.status.channel)
+      return pending.status.channel
+    return throwGreetingResultUnknown(ctx, pendingId, label, pending)
   }
 
   function assertCurrentGreetingUid(expectedUid: string | number) {
@@ -743,9 +742,9 @@ export function handles(runtimeFormData?: FormData) {
     type: 'ai' | 'custom'
     index?: number
     total?: number
-    chatPageState?: { prepared: boolean }
+    pendingId: string
   }) {
-    const { ctx, uid, content, type, index, total, chatPageState } = args
+    const { ctx, uid, content, type, index, total, pendingId } = args
     const label = index != null && total != null ? `第 ${index}/${total} 条` : '单条'
     const messageArgs = {
       form_uid: uid.toString(),
@@ -759,12 +758,6 @@ export function handles(runtimeFormData?: FormData) {
     try {
       const buf = new Message(messageArgs)
       const channel = buf.send()
-      ctx.greetingSend = {
-        ok: true,
-        type,
-        channel,
-        contentLength: content.length,
-      }
       addLogTrace(ctx, '招呼语发送', 'success', `${label}招呼语已通过 ${channel} 发送`)
       return channel
     } catch (e) {
@@ -786,36 +779,37 @@ export function handles(runtimeFormData?: FormData) {
       }
     }
 
-    const pending = await enqueuePendingGreeting({
-      type,
-      fromUid: messageArgs.form_uid,
-      toUid: messageArgs.to_uid,
-      toName: messageArgs.to_name,
-      content,
-      jobName: ctx.listData.jobName,
-      brandName: ctx.listData.brandName,
-    })
+    const pending = await enqueuePendingGreeting(
+      {
+        greetingId: ctx.greetingId,
+        segmentIndex: index,
+        type,
+        fromUid: messageArgs.form_uid,
+        toUid: messageArgs.to_uid,
+        toName: messageArgs.to_name,
+        content,
+        jobName: ctx.listData.jobName,
+        brandName: ctx.listData.brandName,
+      },
+      pendingId,
+    )
     assertCurrentGreetingUid(uid)
 
-    if (chatPageState?.prepared !== true) {
-      try {
-        await openChatPageForGreeting(ctx, pending.id, uid, index, total)
-        assertCurrentGreetingUid(uid)
-        if (chatPageState) {
-          chatPageState.prepared = true
-        }
-      } catch (e) {
-        assertCurrentGreetingUid(uid)
-        addLogTrace(ctx, '招呼语发送', 'danger', `${label}招呼语打开聊天页失败`, {
-          pendingId: pending.id,
-          index,
-          total,
-          error: errorHandle(e),
-        })
-        await cancelPendingGreeting(ctx, pending.id, uid, label)
-        if (common.deliverStop) throw new DeliveryStoppedError('用户已停止投递，待发送招呼语已取消')
-        throw new GreetError(`打开聊天页失败：${errorHandle(e)}`)
-      }
+    try {
+      await openChatPageForGreeting(ctx, pending.id, uid, index, total)
+      assertCurrentGreetingUid(uid)
+    } catch (e) {
+      assertCurrentGreetingUid(uid)
+      addLogTrace(ctx, '招呼语发送', 'danger', `${label}招呼语打开聊天页失败`, {
+        pendingId: pending.id,
+        index,
+        total,
+        error: errorHandle(e),
+      })
+      const channel = await cancelPendingGreeting(ctx, pending.id, uid, label)
+      if (channel) return channel
+      if (common.deliverStop) throw new DeliveryStoppedError('用户已停止投递，待发送招呼语已取消')
+      throw new GreetError(`打开聊天页失败：${errorHandle(e)}`)
     }
     const queuedResult = await waitForQueuedGreeting(pending.id, uid, total ?? 1)
     assertCurrentGreetingUid(uid)
@@ -823,21 +817,19 @@ export function handles(runtimeFormData?: FormData) {
       await removePendingGreeting(pending.id, uid)
       throw new GreetingDisabledError(type)
     }
-    if (queuedResult.ok) {
-      ctx.greetingSend = {
-        ok: true,
-        type,
-        channel: 'ChatWebsocket',
-        contentLength: content.length,
-        detail: { pendingId: pending.id, queued: true },
-      }
-      addLogTrace(ctx, '招呼语发送', 'success', `${label}招呼语已通过 ChatWebsocket 发送`, {
+    if (queuedResult.ok && queuedResult.pending?.status?.channel) {
+      const channel = queuedResult.pending.status.channel
+      addLogTrace(ctx, '招呼语发送', 'success', label + '招呼语已通过 ' + channel + ' 发送', {
+        pendingId: pending.id,
         waitedMs: queuedResult.waitedMs,
       })
-      return 'ChatWebsocket'
+      return channel
     }
 
-    if (isPendingGreetingResultUnknown(queuedResult.pending)) {
+    if (
+      (!queuedResult.pending && !queuedResult.stopped) ||
+      isPendingGreetingResultUnknown(queuedResult.pending)
+    ) {
       throwGreetingResultUnknown(ctx, pending.id, label, queuedResult.pending)
     }
 
@@ -849,23 +841,7 @@ export function handles(runtimeFormData?: FormData) {
       }
       const unresolved = await getPendingGreeting(pending.id, uid)
       assertCurrentGreetingUid(uid)
-      if (isPendingGreetingResultUnknown(unresolved)) {
-        throwGreetingResultUnknown(ctx, pending.id, label, unresolved)
-      }
-      ctx.greetingSend = {
-        ok: true,
-        type,
-        channel: 'ChatWebsocket',
-        contentLength: content.length,
-        detail: { pendingId: pending.id, queued: true, stoppedAfterConsumption: true },
-      }
-      addLogTrace(ctx, '招呼语发送', 'success', `${label}招呼语已由聊天页 WebSocket 发送`, {
-        pendingId: pending.id,
-        index,
-        total,
-        contentLength: content.length,
-      })
-      return 'ChatWebsocket'
+      return confirmedHandoff(ctx, pending.id, label, unresolved)
     }
 
     addLogTrace(
@@ -884,7 +860,8 @@ export function handles(runtimeFormData?: FormData) {
     )
     if (!isGeekChatPage()) {
       assertCurrentGreetingUid(uid)
-      await cancelPendingGreeting(ctx, pending.id, uid, label)
+      const channel = await cancelPendingGreeting(ctx, pending.id, uid, label)
+      if (channel) return channel
       ctx.greetingSend = {
         ok: false,
         type,
@@ -911,29 +888,7 @@ export function handles(runtimeFormData?: FormData) {
     if (fallbackClaim == null) {
       const unresolved = await getPendingGreeting(pending.id, uid)
       assertCurrentGreetingUid(uid)
-      if (isPendingGreetingResultUnknown(unresolved)) {
-        throwGreetingResultUnknown(ctx, pending.id, label, unresolved)
-      }
-      ctx.greetingSend = {
-        ok: true,
-        type,
-        channel: 'ChatWebsocket',
-        contentLength: content.length,
-        detail: { pendingId: pending.id, queued: true, fallbackClaimed: false },
-      }
-      addLogTrace(
-        ctx,
-        '招呼语发送',
-        'success',
-        `${label}招呼语已由聊天页 WebSocket 消费，取消 DOM 兜底`,
-        {
-          pendingId: pending.id,
-          index,
-          total,
-          contentLength: content.length,
-        },
-      )
-      return 'ChatWebsocket'
+      return confirmedHandoff(ctx, pending.id, label, unresolved)
     }
     let domResult: Awaited<ReturnType<typeof sendGreetingByDom>>
     try {
@@ -944,13 +899,6 @@ export function handles(runtimeFormData?: FormData) {
       assertCurrentGreetingUid(uid)
       throw e
     }
-    ctx.greetingSend = {
-      ok: true,
-      type,
-      channel: domResult.channel,
-      contentLength: content.length,
-      detail: domResult.detail,
-    }
     addLogTrace(ctx, '招呼语发送', 'success', `${label}招呼语已通过 DOM 发送`, domResult.detail)
     return domResult.channel
   }
@@ -960,8 +908,9 @@ export function handles(runtimeFormData?: FormData) {
     uid: string | number
     messages: string[]
     type: 'ai' | 'custom'
+    controls: StepArgs
   }) {
-    const { ctx, uid, messages, type } = args
+    const { ctx, uid, messages, type, controls } = args
     beginGreetingSendAttempt(ctx)
     const feedback = greetingFeedbackContext(ctx)
     if (feedback) {
@@ -977,19 +926,20 @@ export function handles(runtimeFormData?: FormData) {
           type === 'custom' ? fingerprintGreeting(messages) : ctx.aiGreetingMeta?.fingerprint,
       })
     }
-    const sendRecords: GreetingSendRecord[] = []
+    const sendRecords: GreetingSendRecord[] = [...(ctx.greetingSend?.messages ?? [])]
     const totalLength = messages.reduce((acc, item) => acc + item.length, 0)
 
     ctx.greetingSend = {
       ok: false,
+      progressVersion: 1,
       type,
       contentLength: totalLength,
       messageCount: messages.length,
       messages: sendRecords,
     }
 
-    const chatPageState = { prepared: false }
     for (const [index, content] of messages.entries()) {
+      if (sendRecords.some((record) => record.index === index + 1 && record.ok)) continue
       if (runtimeGreetingMode() !== type) {
         markGreetingDisabled(ctx, sendRecords)
         return { cancelled: true, records: sendRecords }
@@ -1008,7 +958,7 @@ export function handles(runtimeFormData?: FormData) {
         }
         assertDeliveryNotStopped()
         // 每一段都是一次真实发送，闸门按段计而不是按岗位计。
-        await acquireBossAction('greeting', {
+        const acquired = await acquireBossAction('greeting', {
           shouldAbort: () => common.deliverStop,
           onWait: (waitMs) =>
             addLogTrace(
@@ -1020,6 +970,18 @@ export function handles(runtimeFormData?: FormData) {
             ),
         })
         assertDeliveryNotStopped()
+        if (!acquired || (controls.confirmOwner && !(await controls.confirmOwner()))) {
+          throw new DeliveryStoppedError('已失去任务执行权，未继续发送招呼语')
+        }
+        const pendingId = createGreetingId()
+        const progress = ctx.greetingSend!
+        progress.inFlight = { index: index + 1, pendingId }
+        try {
+          await controls.saveGreetingProgress?.()
+        } catch {
+          delete progress.inFlight
+          throw new GreetError('无法保存当前分段进度，未发送该段')
+        }
         const channel = await sendGreetingMessage({
           ctx,
           uid,
@@ -1027,8 +989,9 @@ export function handles(runtimeFormData?: FormData) {
           type,
           index: index + 1,
           total: messages.length,
-          chatPageState,
+          pendingId,
         })
+        delete progress.inFlight
         sendRecords.push({
           index: index + 1,
           ok: true,
@@ -1042,24 +1005,40 @@ export function handles(runtimeFormData?: FormData) {
             index: index + 1,
             total: messages.length,
             text: content,
+            pendingId,
             channel,
             factIds: ctx.aiGreetingMeta?.segmentFactIds?.[index],
           })
+        }
+        // Release the receipt only after the durable record contains the index.
+        try {
+          await controls.saveGreetingProgress?.()
+        } catch {
+          throw new GreetError('分段已交给本地通道，保存进度失败，已停止后续发送')
+        }
+        if (controls.saveGreetingProgress) {
+          await removePendingGreeting(pendingId, uid, true).catch(() => false)
         }
       } catch (e) {
         if (e instanceof GreetingDisabledError) {
           markGreetingDisabled(ctx, sendRecords)
           return { cancelled: true, records: sendRecords }
         }
-        sendRecords.push({
-          index: index + 1,
-          ok: false,
-          content,
-          contentLength: content.length,
-          error: errorHandle(e),
-        })
+        if (!sendRecords.some((record) => record.index === index + 1 && record.ok))
+          sendRecords.push({
+            index: index + 1,
+            ok: false,
+            content,
+            contentLength: content.length,
+            error: errorHandle(e),
+          })
         ctx.greetingSend = {
           ...(ctx.greetingSend ?? { type }),
+          inFlight:
+            e instanceof DeliveryStoppedError || e instanceof GreetError
+              ? undefined
+              : ctx.greetingSend?.inFlight,
+          progressVersion: 1,
           ok: false,
           type,
           error: errorHandle(e),
@@ -1083,6 +1062,7 @@ export function handles(runtimeFormData?: FormData) {
 
     ctx.greetingSend = {
       ok: true,
+      progressVersion: 1,
       type,
       channel: sendRecords
         .map((item) => item.channel)
@@ -1250,7 +1230,10 @@ export function handles(runtimeFormData?: FormData) {
       assertCurrentGreetingUid(expectedUid)
       pending = await getPendingGreeting(pendingId, expectedUid)
       assertCurrentGreetingUid(expectedUid)
-      if (pending == null) return { ok: true, waitedMs: waited() }
+      if (!pending) return { ok: false, waitedMs: waited() }
+      if (pending.status?.stage === 'handed-off') {
+        return { ok: Boolean(pending.status.channel), pending, waitedMs: waited() }
+      }
       if (pending.status?.stage === 'failed') return { ok: false, pending, waitedMs: waited() }
       // Only cut short waits that have never reached a usable connection.
       if (
@@ -1545,6 +1528,7 @@ export function handles(runtimeFormData?: FormData) {
             uid,
             messages: greetingMessages,
             type: mode,
+            controls: args,
           })
           if (result.cancelled) return
           addLogTrace(
@@ -1577,7 +1561,7 @@ export function handles(runtimeFormData?: FormData) {
     return [text]
   }
 
-  const retryGreeting: Handler = async (_, ctx) => {
+  const retryGreeting: Handler = async (controls, ctx) => {
     const mode = runtimeGreetingMode()
     if (mode === 'none' || ctx.greetingSend?.type === 'none') {
       ctx.message = undefined
@@ -1618,6 +1602,12 @@ export function handles(runtimeFormData?: FormData) {
               ?.split('\n')
               .map((item) => item.trim())
               .filter(Boolean)
+    if (ctx.greetingSend?.inFlight) {
+      if (controls.confirmOwner && !(await controls.confirmOwner())) {
+        throw new DeliveryStoppedError('已失去任务执行权，未继续核对招呼语')
+      }
+      await reconcileInterruptedSegment(ctx, uid, existingMessages ?? [], controls)
+    }
     const sentIndexes = new Set(
       ctx.greetingSend?.messages?.filter((item) => item.ok).map((item) => item.index) ?? [],
     )
@@ -1656,109 +1646,81 @@ export function handles(runtimeFormData?: FormData) {
       return
     }
 
-    const type = existingType
-    beginGreetingSendAttempt(ctx)
-    const feedback = greetingFeedbackContext(ctx)
-    if (feedback) {
-      void appendGreetingGenerated(uid, feedback, {
-        type,
-        messages: existingMessages,
-        usedFactIds: ctx.aiGreetingMeta?.usedFactIds,
-        segmentFactIds: ctx.aiGreetingMeta?.segmentFactIds,
-        anchor: ctx.aiGreetingMeta?.anchor,
-        review: ctx.aiGreetingMeta?.review,
-        audit: ctx.aiGreetingMeta?.audit,
-        fingerprint:
-          type === 'custom'
-            ? fingerprintGreeting(existingMessages)
-            : ctx.aiGreetingMeta?.fingerprint,
-      })
-    }
-    const mergedRecords = [...(ctx.greetingSend?.messages ?? [])]
-    const totalLength = existingMessages.reduce((acc, item) => acc + item.length, 0)
+    const result = await sendGreetingMessages({
+      ctx,
+      uid,
+      messages: existingMessages,
+      type: existingType,
+      controls,
+    })
+    if (!result.cancelled)
+      addLogTrace(ctx, '招呼语发送', 'success', '招呼语已续发完成', result.records)
+  }
 
-    ctx.greetingSend = {
-      ok: false,
-      type,
-      contentLength: totalLength,
-      messageCount: existingMessages.length,
-      messages: mergedRecords,
+  async function reconcileInterruptedSegment(
+    ctx: logData,
+    uid: string | number,
+    messages: string[],
+    controls: StepArgs,
+  ) {
+    const progress = ctx.greetingSend!
+    const { index, pendingId } = progress.inFlight!
+    const label = '第 ' + index + '/' + messages.length + ' 条'
+    const item = await getPendingGreeting(pendingId, uid)
+    assertCurrentGreetingUid(uid)
+    if (
+      !item ||
+      !ctx.greetingId ||
+      item.greetingId !== ctx.greetingId ||
+      item.segmentIndex !== index ||
+      item.content !== messages[index - 1] ||
+      item.toUid !== String(ctx.bossData?.data.bossId) ||
+      item.type !== progress.type
+    ) {
+      throwGreetingResultUnknown(ctx, pendingId, label, item)
     }
-
-    const chatPageState = { prepared: false }
-    for (const item of pendingMessages) {
-      try {
-        assertDeliveryNotStopped()
-        assertGreetingEnabled(type)
-        const channel = await sendGreetingMessage({
-          ctx,
-          uid,
-          content: item.content,
-          type,
-          index: item.index,
-          total: existingMessages.length,
-          chatPageState,
-        })
-        mergedRecords.push({
-          index: item.index,
+    if (item.status?.stage === 'cancelled') {
+      throwGreetingResultUnknown(ctx, pendingId, label, item)
+    }
+    // Cancel and re-pace only work that never reached the channel. Removal
+    // and dispatch use the same cross-tab lock. A racing handoff wins.
+    const channel = await cancelPendingGreeting(ctx, pendingId, uid, label)
+    delete progress.inFlight
+    if (channel) {
+      const records = (progress.messages ??= [])
+      if (!records.some((record) => record.index === index && record.ok)) {
+        records.push({
+          index,
           ok: true,
           channel,
           content: item.content,
           contentLength: item.content.length,
         })
-        if (feedback) {
+        const feedback = greetingFeedbackContext(ctx)
+        if (feedback)
           void appendGreetingSent(uid, feedback, {
-            type,
-            index: item.index,
-            total: existingMessages.length,
+            handedOffAt: item.status?.observedAt,
+            recoveredAt: Date.now(),
+            type: item.type,
+            index,
+            total: messages.length,
             text: item.content,
+            pendingId,
             channel,
-            factIds: ctx.aiGreetingMeta?.segmentFactIds?.[item.index - 1],
+            factIds: ctx.aiGreetingMeta?.segmentFactIds?.[index - 1],
           })
-        }
-      } catch (e) {
-        mergedRecords.push({
-          index: item.index,
-          ok: false,
-          content: item.content,
-          contentLength: item.content.length,
-          error: errorHandle(e),
-        })
-        ctx.greetingSend = {
-          ...(ctx.greetingSend ?? { type }),
-          ok: false,
-          type,
-          error: errorHandle(e),
-          contentLength: totalLength,
-          messageCount: existingMessages.length,
-          messages: mergedRecords,
-        }
-        if (feedback) {
-          void appendGreetingFailed(uid, feedback, {
-            type,
-            index: item.index,
-            total: existingMessages.length,
-            text: item.content,
-            stage: 'send',
-            error: errorHandle(e),
-          })
-        }
-        throw e
       }
     }
-
-    ctx.greetingSend = {
-      ok: true,
-      type,
-      channel: mergedRecords
-        .map((item) => item.channel)
-        .filter(Boolean)
-        .join(', '),
-      contentLength: totalLength,
-      messageCount: existingMessages.length,
-      messages: mergedRecords,
-    }
-    addLogTrace(ctx, '招呼语发送', 'success', '招呼语已续发完成', mergedRecords)
+    addLogTrace(
+      ctx,
+      '招呼语发送',
+      'info',
+      label + (channel ? '已核对本地发送回执，跳过续发' : '未交给通道，重新排队'),
+      { pendingId },
+    )
+    await controls.saveGreetingProgress?.()
+    if (channel && controls.saveGreetingProgress)
+      await removePendingGreeting(pendingId, uid, true).catch(() => false)
   }
 
   function isPlainResultUnknown(detail: unknown) {

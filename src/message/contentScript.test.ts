@@ -54,6 +54,35 @@ const { ContentCounter, InjectBackgroundAdapter, ProvideContentAdapter, setBridg
   contentScriptModule
 
 describe('MAIN-world content counter', () => {
+  it('only wakes the matching overdue wait from the extension, without advancing an early deadline', async () => {
+    vi.useFakeTimers()
+    const run = new AbortController()
+    try {
+      const { BATCH_REST_WAKE } = await import('@/delivery/batchRest')
+      const { waitForDeliveryDeadline } = await import('@/delivery/deadline')
+      setBridgeToken('rest-bridge')
+      const done = vi.fn()
+      const dueAt = Date.now() + 30_000
+      const pending = waitForDeliveryDeadline(dueAt, run.signal, () => false, 'run').then(done)
+      const wake = (runId: string, id = 'test-extension') =>
+        runtimeListeners
+          .map((handler) => handler({ type: BATCH_REST_WAKE, runId }, { id }))
+          .find(Boolean)
+      expect(await wake('run')).toMatchObject({ observed: true })
+      expect(done).not.toHaveBeenCalled()
+      vi.setSystemTime(dueAt + 90_000)
+      expect(await wake('wrong-task')).toMatchObject({ observed: false })
+      expect(await wake('run', 'other')).toBeUndefined()
+      expect(done).not.toHaveBeenCalled()
+      expect(await wake('run')).toMatchObject({ observed: true })
+      await pending
+      expect(done).toHaveBeenCalledOnce()
+      expect(await wake('run')).toMatchObject({ observed: false })
+    } finally {
+      run.abort()
+      vi.useRealTimers()
+    }
+  })
   it('reads required unlimitedStorage through the API available to content scripts', async () => {
     storageBytesInUse.mockResolvedValueOnce(20 * 1024 * 1024)
     storageManifest.mockReturnValueOnce({ permissions: ['storage', 'unlimitedStorage'] })

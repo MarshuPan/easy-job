@@ -164,6 +164,8 @@ export function appendGreetingSent(
     text: string
     channel?: string
     pendingId?: string
+    recoveredAt?: number
+    handedOffAt?: number
     factIds?: readonly string[]
   },
 ) {
@@ -180,10 +182,12 @@ export function appendGreetingSent(
       segmentCount: args.total,
       channel: args.channel,
       pendingId: args.pendingId,
+      recoveredAt: args.recoveredAt,
       factIds: args.factIds ? [...new Set(args.factIds)] : undefined,
       confirmation: 'local-channel',
       ...feedbackText(args.text),
     }),
+    args.handedOffAt,
   )
 }
 

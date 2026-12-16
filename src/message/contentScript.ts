@@ -3,6 +3,7 @@ import { defineProxy } from 'comctx'
 
 import type { StorageItemKey } from '#imports'
 import { browser, storage } from '#imports'
+import { BATCH_REST_WAKE } from '@/delivery/batchRest'
 import { AiTaskAdmissionController, defaultAiTaskAdmissionOptions } from '@/utils/aiTaskAdmission'
 import {
   AiTaskRequestValidationError,
@@ -309,6 +310,25 @@ export class InjectBackgroundAdapter implements Adapter<MessageMeta> {
 
 browser.runtime.onMessage.addListener((message, sender) => {
   const activeBridgeToken = getBridgeToken()
+  if (
+    activeBridgeToken != null &&
+    sender?.id === browser.runtime.id &&
+    message?.type === BATCH_REST_WAKE &&
+    typeof message.runId === 'string'
+  ) {
+    // A nudge can only release an already-due local wait for this task.
+    const observed = !window.dispatchEvent(
+      new CustomEvent(BATCH_REST_WAKE, {
+        detail: message.runId,
+        cancelable: true,
+      }),
+    )
+    return Promise.resolve({
+      type: BATCH_REST_WAKE,
+      observed,
+      visibility: document.visibilityState,
+    })
+  }
   if (
     activeBridgeToken != null &&
     sender?.id === browser.runtime.id &&

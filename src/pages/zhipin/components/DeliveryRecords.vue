@@ -625,7 +625,7 @@ function exportRecords() {
 </script>
 
 <template>
-  <section class="delivery-records">
+  <section v-if="props.visible" class="delivery-records">
     <div class="delivery-records__head instrument-view-toolbar">
       <div class="delivery-records__count">
         <strong>投递记录 · {{ recordRows.length }}</strong>

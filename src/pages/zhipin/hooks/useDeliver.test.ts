@@ -114,6 +114,7 @@ vi.mock('@/stores/jobs', () => ({
   },
 }))
 
+const paceDiagnostic = vi.hoisted(() => vi.fn())
 vi.mock('@/stores/log', async () => {
   const actual = await vi.importActual<typeof import('@/stores/log')>('@/stores/log')
   return {
@@ -125,10 +126,11 @@ vi.mock('@/stores/log', async () => {
       data: { value: logRecords },
       flush: flushMock,
       hydrate: hydrateMock,
+      refreshGreetingRecords: vi.fn(async () => undefined),
       finishDelivery: logFinishDeliveryMock,
       info: logInfoMock,
       debug: logInfoMock,
-      recordDiagnostic: vi.fn(),
+      recordDiagnostic: paceDiagnostic,
       startDelivery: logStartDeliveryMock,
       touchDelivery: logTouchDeliveryMock,
     }),
@@ -414,12 +416,13 @@ describe('useDeliver job list flow', () => {
   })
 
   it('records which pace band produced the wait, not just the wait', async () => {
+    paceDiagnostic.mockClear()
     // 只看到「目标 22 秒」判断不出该不该调曲线：同一个数可能来自 1.8 档，
     // 也可能来自用户把配置调小了，两者要采取的动作完全相反。
     vi.mocked(getCurrentPaceMultiplier).mockResolvedValue(1.8)
     formData.delay.deliveryInterval = 40
     formData.delay.deliveryIntervalMax = 40
-    // delayWithStop 走真实时钟轮询，不接假时钟这里会空转到真的等完。
+    // 使用同一个模拟时钟核对计划时间和唤醒时间。
     const clock = { now: Date.now() }
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock.now)
     delayMock.mockImplementation(async (seconds: number) => {
@@ -437,6 +440,14 @@ describe('useDeliver job list flow', () => {
     const paceLog = logInfoMock.mock.calls.find(([stage]) => stage === '投递节奏')
     expect(paceLog).toBeDefined()
     expect(String(paceLog?.[1])).toContain('"paceMultiplier":1.8')
+    const wake = paceDiagnostic.mock.calls.find(([name]) => name === '投递等待结束')?.[1]
+    expect(wake).toMatchObject({
+      phase: 'before-publish',
+      jobId: 'job-pace-log',
+      lateMs: 0,
+      visibilityAtWake: document.visibilityState,
+    })
+    expect(wake.wokeAt).toBe(wake.dueAt)
   })
 
   it('runs a job faster early in a session than late in one', async () => {
@@ -971,8 +982,9 @@ describe('useDeliver job list flow', () => {
     await useDeliver().jobListHandle()
 
     expect(statistics.todayData.success).toBe(1)
-    expect(delayMock).toHaveBeenCalledWith(expect.any(Number))
-    expect(Number(delayMock.mock.calls[0]?.[0])).toBeLessThanOrEqual(5)
+    expect(delayMock).toHaveBeenCalledTimes(1)
+    expect(delayMock).toHaveBeenCalledWith(expect.any(Number), expect.any(AbortSignal))
+    expect(Number(delayMock.mock.calls[0]?.[0])).toBeGreaterThan(59)
   })
 
   it('does not enter batch rest after reaching the daily delivery limit', async () => {

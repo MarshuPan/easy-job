@@ -3,6 +3,53 @@ import { useUser } from '@/stores/user'
 
 import { getCurrentAppVersion } from './extensionRuntimeHealth'
 import { createGreetingId } from './greetingFeedback'
+import { getErrorMessage } from './providerHealth'
+
+type InitializationResult =
+  | {
+      stage: 'runtime' | 'account' | 'config' | 'jobs' | 'pager'
+      status: 'failed'
+      error: unknown
+      code?: string
+    }
+  | { stage: 'config' | 'pager'; status: 'ready'; configRevision?: number }
+
+// 账号日志本身也可能加载失败。启动诊断直接走页面心跳的通道，不能等待投递日志就绪。
+export async function reportPageInitialization(
+  result: InitializationResult,
+  startedAt: number,
+  accountUid?: string | number,
+) {
+  try {
+    const at = Date.now()
+    const uid = accountUid == null ? undefined : String(accountUid)
+    const withoutUid = (text?: string) => (uid ? text?.replaceAll(uid, '[account]') : text)
+    const detail =
+      result.status === 'failed'
+        ? {
+            code: result.code,
+            error: withoutUid(getErrorMessage(result.error)),
+            stack: result.error instanceof Error ? withoutUid(result.error.stack) : undefined,
+          }
+        : { configRevision: result.configRevision }
+    await counter.localDiagnosticAppend({
+      stream: 'logs',
+      event: 'runtime.initialization',
+      accountUid: uid,
+      at,
+      data: {
+        stage: result.stage,
+        status: result.status,
+        elapsedMs: at - startedAt,
+        route: location.pathname,
+        version: getCurrentAppVersion(),
+        ...detail,
+      },
+    })
+  } catch {
+    // 通信桥失效时，仍由页面报告原始启动失败。
+  }
+}
 
 export function startRuntimeObservation() {
   const pageSessionId = createGreetingId()
