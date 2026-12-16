@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 私密报告安全漏洞
+    url: https://github.com/MarshuPan/easy-job/security/advisories/new
+    about: 请在此报告安全问题或隐私泄露，避免公开敏感细节。
+  - name: 使用指南与常见问题
+    url: https://github.com/MarshuPan/easy-job#readme
+    about: 查阅安装、升级、岗位筛选、发送状态和日志复盘说明。

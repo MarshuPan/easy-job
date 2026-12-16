@@ -1,0 +1,35 @@
+name: 功能建议
+description: 说明想改进的求职场景和预期效果
+title: '[建议] '
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这是公开讨论区。请用虚构示例描述你的需求。
+        如果涉及漏洞或数据泄露，请使用[私密安全报告](https://github.com/MarshuPan/easy-job/security/advisories/new)。
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 目前遇到什么困难
+      description: 你希望完成什么操作？在哪一步受阻？
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 希望如何改进
+      description: 可以用一组虚构输入，描述你希望看到的操作和结果。
+    validations:
+      required: true
+  - type: textarea
+    id: alternative
+    attributes:
+      label: 现有做法和局限
+      description: 如果试过其他方式，可以说明哪些地方仍然不方便。
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 公开前检查
+      options:
+        - label: 示例均为虚构，未附带个人资料、账号信息、聊天记录、日志、密钥或配置文件。
+          required: true
